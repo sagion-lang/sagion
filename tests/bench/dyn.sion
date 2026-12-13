@@ -1,0 +1,9 @@
+d = {}
+s = ""
+loop 20000 times:
+    s += "x"
+d["data"] = s
+total = 0
+loop 20000 times:
+    total += len(d.data)
+show total

@@ -1,0 +1,50 @@
+# datex - calendar helpers, written in Sagion.
+make is_leap(year):
+    when year % 400 == 0:
+        give true
+    when year % 100 == 0:
+        give false
+    give year % 4 == 0
+
+make days_in_month(year, month):
+    lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    when month == 2 and is_leap(year):
+        give 29
+    give lengths[month - 1]
+
+make valid_date(year, month, day):
+    when month < 1 or month > 12:
+        give false
+    give day >= 1 and day <= days_in_month(year, month)
+
+make day_of_year(year, month, day):
+    total = day
+    m = 1
+    repeat when m < month:
+        total += days_in_month(year, m)
+        m += 1
+    give total
+
+make weekday_name(year, month, day):
+    offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    y = year
+    when month < 3:
+        y -= 1
+    index = (y + floor(y / 4) - floor(y / 100) + floor(y / 400) + offsets[month - 1] + day) % 7
+    names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    give names[index]
+
+make iso_date(year, month, day):
+    m = text(month)
+    d = text(day)
+    when month < 10:
+        m = "0" + m
+    when day < 10:
+        d = "0" + d
+    give text(year) + "-" + m + "-" + d
+
+make age_on(birth_year, birth_month, birth_day, year, month, day):
+    age = year - birth_year
+    when month < birth_month or (month == birth_month and day < birth_day):
+        age -= 1
+    give age

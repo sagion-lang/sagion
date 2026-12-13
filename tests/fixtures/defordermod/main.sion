@@ -1,0 +1,4 @@
+make bump():
+    give counter.next()
+use counter
+show bump()

@@ -1,0 +1,18 @@
+x = 7
+y = 6
+show x * y
+make square(n):
+    give n * n
+show square(9)
+words = ["Sagion", "is", "new"]
+show join(" ", words)
+show len(words)
+data = {"name": "Sagion", "speed": "fast"}
+show data.name
+show data["speed"]
+when 1 + 1 == 2 and not false:
+    show "logic ok"
+total = 0
+loop n in [1, 2, 3, 4]:
+    total += n
+show total

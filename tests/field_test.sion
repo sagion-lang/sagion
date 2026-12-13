@@ -1,0 +1,27 @@
+# 100-user synthetic field test: reads the dataset and analyses it
+# with the new libraries. Run from the project root.
+use file
+use csvx
+use tablex
+use statsx
+
+raw = file.read("datasets/field_test_100.csv")
+parsed = csvx.parse(raw)
+rows = []
+i = 1
+repeat when i < len(parsed):
+    cells = parsed[i]
+    row = {"user_id": cells[0], "segment": cells[1], "city": cells[2], "task_library": cells[3], "score": num(cells[4]), "amount": num(cells[5]), "minutes": num(cells[6])}
+    rows = rows + [row]
+    i += 1
+
+scores = tablex.column(rows, "score")
+show "users", len(rows)
+show "segments", tablex.group_count(rows, "segment")
+show "libraries_used", len(tablex.group_count(rows, "task_library"))
+show "amount_by_city", tablex.group_sum(rows, "city", "amount")
+show "total_amount", tablex.sum_field(rows, "amount")
+show "mean_score", statsx.mean(scores)
+show "median_score", statsx.median(scores)
+show "passed_50", len(tablex.filter_at_least(rows, "score", 50))
+show "total_minutes", tablex.sum_field(rows, "minutes")

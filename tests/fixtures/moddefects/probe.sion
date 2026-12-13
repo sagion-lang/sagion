@@ -1,0 +1,15 @@
+make has_it(data, key):
+    give contains(data, key)
+
+make find_first(items, target):
+    loop item in items:
+        when item == target:
+            give item
+    give none
+
+make closest(nums_list, target):
+    best = nums_list[0]
+    loop n in nums_list:
+        when abs(n - target) < abs(best - target):
+            best = n
+    give best

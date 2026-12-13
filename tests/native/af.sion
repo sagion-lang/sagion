@@ -1,0 +1,4 @@
+make id(v):
+    give v
+show id(42)
+show id("text")

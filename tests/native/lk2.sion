@@ -1,0 +1,4 @@
+s = ""
+loop 200 times:
+    s += "0123456789"
+show len(s)

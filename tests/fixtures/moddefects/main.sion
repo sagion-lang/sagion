@@ -1,0 +1,6 @@
+use probe
+show probe.has_it({"a": 1}, "a")
+show probe.has_it({"a": 1}, "1")
+show probe.find_first([10, 20, 30], 20)
+show probe.find_first(["x", "y"], "y")
+show probe.closest([10, 20, 30], 24)

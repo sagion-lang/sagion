@@ -1,0 +1,9 @@
+make build(n):
+    s = ""
+    loop n times:
+        s += "0123456789"
+    give len(s)
+total = 0
+loop 3000 times:
+    total += build(200)
+show total

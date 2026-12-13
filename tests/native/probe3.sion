@@ -1,0 +1,5 @@
+make square(v):
+    give v * v
+make apply(f, v):
+    give f(v)
+show apply(square, 3)

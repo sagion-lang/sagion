@@ -1,0 +1,16 @@
+# mathx — Sagion's first standard library module, written in Sagion.
+make square(n):
+    give n * n
+
+make cube(n):
+    give n * n * n
+
+make clamp(v, low, high):
+    when v < low:
+        give low
+    when v > high:
+        give high
+    give v
+
+make average(nums):
+    give sum(nums) / len(nums)

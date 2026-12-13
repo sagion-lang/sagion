@@ -1,0 +1,30 @@
+# Stage 2 test — kinds (classes), attempt/failed (errors), use (modules)
+kind Player:
+    make start(name):
+        this.name = name
+        this.score = 0
+    make add(points):
+        this.score += points
+    make label():
+        give this.name + ": " + text(this.score)
+
+p = Player("Sam")
+p.add(30)
+p.add(12)
+show p.label()
+show p.score
+
+attempt:
+    x = 10 / 0
+    show "this should not print"
+failed e:
+    show "caught it safely"
+
+use mathx
+show mathx.square(7)
+show mathx.clamp(99, 0, 50)
+show mathx.average([10, 20, 30])
+
+use textx
+show textx.shout("one")
+show textx.greet("World")

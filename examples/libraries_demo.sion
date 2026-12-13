@@ -1,0 +1,40 @@
+# Fifteen new libraries, one small program.
+use statsx
+use listx
+use dictx
+use textkit
+use moneyx
+use timex
+use datex
+use randx
+use csvx
+use htmlx
+use urlx
+use validatex
+use shopx
+use tablex
+use searchx
+
+scores = [70, 85, 90, 85, 60]
+show "mean", statsx.mean(scores)
+show "median", statsx.median(scores)
+show "sorted", listx.sort_nums(scores)
+show "unique", listx.unique_nums(scores)
+show "counts", dictx.count_values(["a", "b", "a"])
+show "title", textkit.title_case("sam builds fast")
+show "slug", textkit.slug("Hello Sagion World!")
+show "taka", moneyx.taka(1234567.5)
+show "clock", timex.clock(3723)
+show "weekday", datex.weekday_name(2026, 12, 12)
+roll = randx.dice(42, 6)
+show "dice", roll.value
+rows = csvx.parse("name,score\nSam,90\nRiya,85")
+show "csv", csvx.column(rows, 0)
+show "html", htmlx.link("https://example.com/?a=1&b=2", "Open <now>")
+show "url", urlx.encode("sam builds")
+show "email", validatex.email_ok("sam@example.com")
+cart = [{"name": "Book", "price": 300, "qty": 2}, {"name": "Pen", "price": 50, "qty": 4}]
+show "cart", shopx.grand_total(cart, 10, 500, 60)
+sales = [{"city": "Dhaka", "amount": 100}, {"city": "Khulna", "amount": 70}, {"city": "Dhaka", "amount": 50}]
+show "by city", tablex.group_sum(sales, "city", "amount")
+show "search", searchx.binary_index([10, 20, 30, 40], 30)

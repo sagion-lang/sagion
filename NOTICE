@@ -1,0 +1,15 @@
+Sagion
+Copyright 2026 Samiul Haque Samir
+
+This product includes software developed by Samiul Haque Samir.
+
+Third-party components (not bundled; used at build/run time):
+- llvmlite / LLVM (Apache-2.0 with LLVM exceptions) — one-time
+  bootstrap of the self-hosted compiler from source.
+- clang/LLVM or ziglang — assembling generated IR to native code.
+- libcurl (curl licence) — dlopen'd at runtime for web.fetch when
+  present; not distributed with Sagion.
+Programs compiled with Sagion link runtime.c; runtime.c is part of
+Sagion and covered by the Apache-2.0 licence in LICENSE. No licence
+obligation is imposed on user programs beyond Apache-2.0 terms for
+the runtime portion.

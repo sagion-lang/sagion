@@ -1,0 +1,5 @@
+kind Player:
+    make label():
+        give "from a"
+make make_player():
+    give Player()

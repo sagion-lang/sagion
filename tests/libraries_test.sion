@@ -1,0 +1,123 @@
+# Library checks: every PASS line is one verified behaviour.
+use statsx
+use listx
+use dictx
+use textkit
+use moneyx
+use timex
+use datex
+use randx
+use csvx
+use htmlx
+use urlx
+use validatex
+use shopx
+use tablex
+use searchx
+
+passes = 0
+fails = 0
+make check(name, got: any, want: any):
+    when got == want:
+        passes += 1
+        show "PASS", name
+    else:
+        fails += 1
+        show "FAIL", name, "got", got, "want", want
+
+check("stats mean", statsx.mean([10, 20, 30]), 20)
+check("stats median odd", statsx.median([30, 10, 20]), 20)
+check("stats median even", statsx.median([10, 20, 30, 40]), 25)
+check("stats variance", statsx.variance([2, 4, 4, 4, 5, 5, 7, 9]), 4)
+check("stats stdev", statsx.stdev([2, 4, 4, 4, 5, 5, 7, 9]), 2)
+check("stats percentile", statsx.percentile([10, 20, 30, 40, 50], 50), 30)
+check("list reverse", listx.reversed_list([1, 2, 3]), [3, 2, 1])
+check("list sort nums", listx.sort_nums([3, 1, 2]), [1, 2, 3])
+check("list sort texts", listx.sort_texts(["b", "a", "c"]), ["a", "b", "c"])
+check("list unique", listx.unique_nums([1, 1, 2, 2, 3]), [1, 2, 3])
+check("list take", listx.take([1, 2, 3, 4], 2), [1, 2])
+check("list drop", listx.drop([1, 2, 3, 4], 2), [3, 4])
+check("list chunk", listx.chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+check("list flatten", listx.flatten([[1, 2], [3]]), [1, 2, 3])
+check("list count", listx.count_value(["a", "b", "a"], "a"), 2)
+check("dict keys", dictx.keys_of({"a": 1, "b": 2}), ["a", "b"])
+check("dict values", dictx.values_of({"a": 1, "b": 2}), [1, 2])
+check("dict get_or hit", dictx.get_or({"a": 1}, "a", 9), 1)
+check("dict get_or miss", dictx.get_or({"a": 1}, "z", 9), 9)
+check("dict merge", dictx.merge({"a": 1}, {"a": 2, "b": 3}), {"a": 2, "b": 3})
+check("dict count", dictx.count_values(["x", "y", "x"]), {"x": 2, "y": 1})
+check("text substring", textkit.substring("hello", 1, 3), "ell")
+check("text reverse", textkit.reverse_text("abc"), "cba")
+check("text title", textkit.title_case("sam builds fast"), "Sam Builds Fast")
+check("text slug", textkit.slug("Hello Sagion World!"), "hello-sagion-world")
+check("text words", textkit.word_count("one two three"), 3)
+check("text pad left", textkit.pad_left("7", 3, "0"), "007")
+check("text pad right", textkit.pad_right("7", 3, "."), "7..")
+check("text count sub", textkit.count_substring("banana", "an"), 2)
+check("text initials", textkit.initials("Samiul Haque Samir"), "SHS")
+check("money discount", moneyx.after_discount(1000, 10), 900)
+check("money tax", moneyx.with_tax(1000, 5), 1050)
+check("money split", moneyx.split_bill(900, 3), 300)
+check("money grouped", moneyx.grouped(1234567), "1,234,567")
+check("money taka", moneyx.taka(1234.5), "Tk 1,234.50")
+check("money change", moneyx.change_for(70, 100), 30)
+check("time clock", timex.clock(3723), "01:02:03")
+check("time minutes", timex.minutes_seconds(125), "02:05")
+check("time seconds", timex.to_seconds(1, 2, 3), 3723)
+check("time human", timex.human_duration(3723), "1h 2m")
+check("date leap", datex.is_leap(2028), true)
+check("date not leap", datex.is_leap(2026), false)
+check("date month days", datex.days_in_month(2028, 2), 29)
+check("date valid", datex.valid_date(2026, 2, 29), false)
+check("date day of year", datex.day_of_year(2026, 12, 31), 365)
+check("date weekday", datex.weekday_name(2026, 12, 12), "Saturday")
+check("date iso", datex.iso_date(2026, 1, 5), "2026-01-05")
+check("date age", datex.age_on(2000, 6, 15, 2026, 6, 14), 25)
+roll = randx.dice(42, 6)
+check("rand dice fixed seed", roll.value, 4)
+check("rand repeatable", randx.dice(42, 6).value, 4)
+shuffled = randx.shuffle_nums(7, [1, 2, 3, 4, 5])
+check("rand shuffle keeps sum", sum(shuffled.value), 15)
+check("rand shuffle keeps count", len(shuffled.value), 5)
+check("csv parse", csvx.parse("a,b\n1,2"), [["a", "b"], ["1", "2"]])
+check("csv quoted", csvx.parse_line("\"a,b\",c"), ["a,b", "c"])
+check("csv column", csvx.column([["a", "1"], ["b", "2"]], 1), ["1", "2"])
+check("csv escape", csvx.escape_field("a,b"), "\"a,b\"")
+check("csv line", csvx.to_line(["a", "b,c"]), "a,\"b,c\"")
+check("html escape", htmlx.escape("<a & b>"), "&lt;a &amp; b&gt;")
+check("html tag", htmlx.tag("p", "hi <there>"), "<p>hi &lt;there&gt;</p>")
+check("html list", htmlx.bullet_list(["a", "b"]), "<ul><li>a</li><li>b</li></ul>")
+check("url encode", urlx.encode("sam builds!"), "sam%20builds%21")
+check("url decode", urlx.decode("sam%20builds"), "sam builds")
+check("url query", urlx.query({"q": "sagion lang", "page": 2}), "q=sagion%20lang&page=2")
+check("url parse query", urlx.parse_query("q=sagion%20lang&page=2"), {"q": "sagion lang", "page": "2"})
+check("validate digits", validatex.is_digits("12345"), true)
+check("validate number", validatex.is_number_text("-12.5"), true)
+check("validate email", validatex.email_ok("sam@example.com"), true)
+check("validate bad email", validatex.email_ok("sam@example"), false)
+check("validate bd phone", validatex.bd_phone_ok("+8801712345678"), true)
+check("validate password", validatex.password_label("SamBuilds2026!"), "strong")
+check("validate range", validatex.in_range(5, 1, 10), true)
+cart = [{"name": "Book", "price": 300, "qty": 2}, {"name": "Pen", "price": 50, "qty": 4}]
+check("shop subtotal", shopx.subtotal(cart), 800)
+check("shop count", shopx.item_count(cart), 6)
+check("shop total", shopx.grand_total(cart, 10, 500, 60), 720)
+check("shop receipt", shopx.receipt_lines(cart), ["Book x2 = 600", "Pen x4 = 200"])
+check("shop find", shopx.find_item(cart, "Pen").price, 50)
+sales = [{"city": "Dhaka", "amount": 100}, {"city": "Khulna", "amount": 70}, {"city": "Dhaka", "amount": 50}]
+check("table column", tablex.column(sales, "amount"), [100, 70, 50])
+check("table sum", tablex.sum_field(sales, "amount"), 220)
+check("table filter", len(tablex.filter_equal(sales, "city", "Dhaka")), 2)
+check("table sort", tablex.sort_by_num(sales, "amount")[0].amount, 50)
+check("table group sum", tablex.group_sum(sales, "city", "amount"), {"Dhaka": 150, "Khulna": 70})
+check("table group count", tablex.group_count(sales, "city"), {"Dhaka": 2, "Khulna": 1})
+check("table top", tablex.top_by_num(sales, "amount", 1)[0].city, "Dhaka")
+check("search index", searchx.index_of(["a", "b", "c"], "b"), 1)
+check("search binary", searchx.binary_index([10, 20, 30, 40], 30), 2)
+check("search binary miss", searchx.binary_index([10, 20, 30], 25), -1)
+check("search first", searchx.first_at_least([10, 20, 30], 15), 20)
+check("search closest", searchx.closest([10, 20, 30], 24), 20)
+check("search matches", searchx.text_matches(["Dhaka", "Khulna", "Dhanmondi"], "dha"), ["Dhaka", "Dhanmondi"])
+
+show "TOTAL PASS", passes
+show "TOTAL FAIL", fails

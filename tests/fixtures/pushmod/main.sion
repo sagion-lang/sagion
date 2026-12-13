@@ -1,0 +1,8 @@
+use helper
+a = [1, 2]
+helper.add_num(a, 3)
+show a
+show helper.build()
+b = [1, "y"]
+helper.add_text(b)
+show b

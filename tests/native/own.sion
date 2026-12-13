@@ -1,0 +1,16 @@
+make wrap(s):
+    give s + "!"
+d = {"n": 1}
+loop 50000 times:
+    d["n"] += 1
+    d.count = d["n"]
+xs = [1, "a"]
+loop 50000 times:
+    xs[0] += 1
+t = wrap("hi")
+show d, xs, t
+make maked(v):
+    d2 = {"v": v}
+    give d2
+r = maked(7)
+show r.v, len(r)

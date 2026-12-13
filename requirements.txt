@@ -1,0 +1,5 @@
+# Sagion native compiler (Stage 3) build requirements
+# Python 3.12.3, llvmlite pinned below; linking needs gcc 13.3 (system).
+llvmlite==0.50.0
+# ziglang: cc fallback when clang is absent, and the wasm32-wasi target.
+ziglang==0.17.1

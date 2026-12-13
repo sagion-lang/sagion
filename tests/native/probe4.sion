@@ -1,0 +1,6 @@
+make pick(flag):
+    when flag:
+        give 1
+    give 2.5
+show pick(true)
+show pick(false)

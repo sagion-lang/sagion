@@ -1,0 +1,9 @@
+make add_num(xs, v):
+    push(xs, v)
+make add_text(xs):
+    push(xs, "x")
+make build():
+    rows = []
+    loop i in range(3):
+        push(rows, {"n": i})
+    give rows

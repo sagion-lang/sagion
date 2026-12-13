@@ -1,0 +1,79 @@
+# textkit - text helpers, written in Sagion.
+make substring(s, start, count):
+    out = ""
+    i = start
+    repeat when i < start + count and i < len(s):
+        out = out + s[i]
+        i += 1
+    give out
+
+make reverse_text(s):
+    out = ""
+    i = len(s) - 1
+    repeat when i >= 0:
+        out = out + s[i]
+        i -= 1
+    give out
+
+make capitalize_word(word):
+    when len(word) == 0:
+        give word
+    give upper(word[0]) + lower(substring(word, 1, len(word) - 1))
+
+make title_case(s):
+    parts = split(" ", lower(trim(s)))
+    out = []
+    loop part in parts:
+        when len(part) > 0:
+            push(out, capitalize_word(part))
+    give join(" ", out)
+
+make slug(s):
+    lowered = lower(trim(s))
+    out = ""
+    loop ch in lowered:
+        when ch == " " or ch == "_":
+            when len(out) > 0 and out[len(out) - 1] != "-":
+                out = out + "-"
+        else when contains("abcdefghijklmnopqrstuvwxyz0123456789-", ch):
+            out = out + ch
+    give out
+
+make word_count(s):
+    parts = split(" ", trim(s))
+    total = 0
+    loop part in parts:
+        when len(part) > 0:
+            total += 1
+    give total
+
+make pad_left(s, width, fill):
+    out = s
+    repeat when len(out) < width:
+        out = fill + out
+    give out
+
+make pad_right(s, width, fill):
+    out = s
+    repeat when len(out) < width:
+        out = out + fill
+    give out
+
+make count_substring(s, part):
+    total = 0
+    i = 0
+    repeat when i + len(part) <= len(s):
+        when substring(s, i, len(part)) == part:
+            total += 1
+            i += len(part)
+        else:
+            i += 1
+    give total
+
+make initials(name):
+    parts = split(" ", trim(name))
+    out = ""
+    loop part in parts:
+        when len(part) > 0:
+            out = out + upper(part[0])
+    give out

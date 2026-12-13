@@ -1,0 +1,31 @@
+# htmlx - safe HTML building helpers, written in Sagion.
+make escape(s):
+    out = replace(s, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    give out
+
+make tag(name, body):
+    give "<" + name + ">" + escape(body) + "</" + name + ">"
+
+make heading(level, body):
+    give tag("h" + text(level), body)
+
+make paragraph(body):
+    give tag("p", body)
+
+make link(url, label):
+    give "<a href=\"" + escape(url) + "\">" + escape(label) + "</a>"
+
+make image(url, alt):
+    give "<img src=\"" + escape(url) + "\" alt=\"" + escape(alt) + "\">"
+
+make bullet_list(items):
+    out = "<ul>"
+    loop item in items:
+        out = out + tag("li", item)
+    give out + "</ul>"
+
+make page(title, body_html):
+    give "<!doctype html><html><head><meta charset=\"utf-8\"><title>" + escape(title) + "</title></head><body>" + body_html + "</body></html>"

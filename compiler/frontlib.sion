@@ -1,0 +1,754 @@
+# Sagion front-end library, written in Sagion (Stage 4 slice 1; module
+# form since slice 2, DESIGN-stage4-slice2.md B1).
+# Lexer + parser + canonical AST dump (DESIGN-stage4.md).
+# House style: explicit state, no globals mutated by makes, pure ASCII.
+
+# ---------- small helpers ----------
+
+# Syntax failures record and raise silently (slice 3, F4): the driver
+# owns the diagnostic channel. last_error() reads the record.
+ERR = {"text": ""}
+
+make fail(msg):
+    ERR["text"] = msg
+    bad = [][0]
+    give none
+
+make last_error():
+    give ERR["text"]
+
+make is_digit(ch):
+    give contains("0123456789", ch)
+
+make is_alpha(ch):
+    give contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", ch)
+
+make is_alnum(ch):
+    give is_digit(ch) or is_alpha(ch)
+
+make sub(s, a, b):
+    out = ""
+    k = a
+    repeat when k < b and k < len(s):
+        out = out + s[k]
+        k = k + 1
+    give out
+
+make pop_list(xs):
+    out = []
+    k = 0
+    repeat when k < len(xs) - 1:
+        push(out, xs[k])
+        k = k + 1
+    give out
+
+make tok(tt, vv, line):
+    give {"t": tt, "v": vv, "line": line}
+
+# ---------- lexer ----------
+
+make strip_comment(raw):
+    line = ""
+    in_str = false
+    escd = false
+    k = 0
+    repeat when k < len(raw):
+        ch = raw[k]
+        when escd:
+            line = line + ch
+            escd = false
+        else when ch == "\\" and in_str:
+            line = line + ch
+            escd = true
+        else when ch == "\"":
+            in_str = not in_str
+            line = line + ch
+        else when ch == "#" and not in_str:
+            give line
+        else:
+            line = line + ch
+        k = k + 1
+    give line
+
+make scan_string(content, i, lineno):
+    # content[i] is the opening quote. Gives [value, next_index].
+    buf = ""
+    j = i + 1
+    repeat when j < len(content):
+        ch = content[j]
+        when ch == "\\" and j + 1 < len(content):
+            nxt = content[j + 1]
+            when nxt == "n":
+                buf = buf + "\n"
+            else when nxt == "t":
+                buf = buf + "\t"
+            else when nxt == "\"":
+                buf = buf + "\""
+            else when nxt == "\\":
+                buf = buf + "\\"
+            else:
+                buf = buf + nxt
+            j = j + 2
+        else when ch == "\"":
+            give [buf, j + 1]
+        else:
+            buf = buf + ch
+            j = j + 1
+    fail("a string is missing its closing quote")
+    give [buf, j]
+
+make scan_number(content, i):
+    # Gives [value, next_index]; mirrors the seed scan (one dot at most).
+    j = i
+    dot = false
+    repeat when j < len(content) and (is_digit(content[j]) or (content[j] == "." and not dot)):
+        when content[j] == ".":
+            dot = true
+        j = j + 1
+    give [num(sub(content, i, j)), j, sub(content, i, j)]
+
+make scan_word(content, i):
+    j = i
+    repeat when j < len(content) and is_alnum(content[j]):
+        j = j + 1
+    give [sub(content, i, j), j]
+
+make tokenize(src):
+    keywords = ["show", "make", "give", "when", "else", "loop", "times", "in", "and", "or", "not", "true", "false", "none", "ask", "fetch", "as", "json", "kind", "attempt", "failed", "use", "repeat", "stop", "skip"]
+    two_ops = ["==", "!=", ">=", "<=", "+=", "-=", "*=", "/=", "->"]
+    sagion_ops = "+-*/%<>=(),:[]{{}}."
+    toks = []
+    stack = [0]
+    raw_lines = lines(src)
+    li = 0
+    repeat when li < len(raw_lines):
+        lineno = li + 1
+        line = strip_comment(raw_lines[li])
+        li = li + 1
+        when trim(line) == "":
+            skip
+        indent = 0
+        repeat when indent < len(line) and line[indent] == " ":
+            indent = indent + 1
+        content = trim(line)
+        when indent > stack[len(stack) - 1]:
+            push(stack, indent)
+            push(toks, tok("INDENT", none, lineno))
+        repeat when indent < stack[len(stack) - 1]:
+            stack = pop_list(stack)
+            push(toks, tok("DEDENT", none, lineno))
+        i = 0
+        repeat when i < len(content):
+            c = content[i]
+            when c == " " or c == "\t":
+                i = i + 1
+                skip
+            when c == "\"":
+                r = scan_string(content, i, lineno)
+                push(toks, tok("STRING", r[0], lineno))
+                i = r[1]
+                skip
+            when is_digit(c):
+                r = scan_number(content, i)
+                tk = tok("NUMBER", r[0], lineno)
+                tk["raw"] = r[2]
+                push(toks, tk)
+                i = r[1]
+                skip
+            when is_alpha(c):
+                r = scan_word(content, i)
+                when contains(keywords, r[0]):
+                    push(toks, tok("KW", r[0], lineno))
+                else:
+                    push(toks, tok("NAME", r[0], lineno))
+                i = r[1]
+                skip
+            two = sub(content, i, i + 2)
+            when contains(two_ops, two):
+                push(toks, tok("OP", two, lineno))
+                i = i + 2
+                skip
+            when contains(sagion_ops, c):
+                push(toks, tok("OP", c, lineno))
+                i = i + 1
+                skip
+            fail("unknown character in lexer")
+        push(toks, tok("NEWLINE", none, lineno))
+    repeat when len(stack) > 1:
+        stack = pop_list(stack)
+        push(toks, tok("DEDENT", none, len(raw_lines)))
+    push(toks, tok("EOF", none, len(raw_lines)))
+    give toks
+
+# ---------- parser (state is one dict: {"toks": [...], "pos": n}) ----------
+
+make nd(k, line):
+    give {"k": k, "line": line}
+
+make pk(st):
+    give st["toks"][st["pos"]]
+
+make nx(st):
+    t = st["toks"][st["pos"]]
+    st["pos"] = st["pos"] + 1
+    give t
+
+make at_op(st, v):
+    t = pk(st)
+    give t["t"] == "OP" and t["v"] == v
+
+make at_kw(st, v):
+    t = pk(st)
+    give t["t"] == "KW" and t["v"] == v
+
+make expect_op(st, v):
+    t = nx(st)
+    when not (t["t"] == "OP" and t["v"] == v):
+        fail("expected an operator")
+    give t
+
+make expect_t(st, tt):
+    t = nx(st)
+    when t["t"] != tt:
+        fail("expected a token type")
+    give t
+
+make skip_nl(st):
+    repeat when pk(st)["t"] == "NEWLINE":
+        nx(st)
+
+make parse_block(st):
+    stmts = []
+    skip_nl(st)
+    repeat when true:
+        t = pk(st)
+        when t["t"] == "EOF" or t["t"] == "DEDENT":
+            stop
+        push(stmts, parse_stmt(st))
+        skip_nl(st)
+    give stmts
+
+make parse_ind_block(st):
+    expect_t(st, "NEWLINE")
+    expect_t(st, "INDENT")
+    body = parse_block(st)
+    expect_t(st, "DEDENT")
+    give body
+
+make is_cmp_op(v):
+    give v == "==" or v != "" and (v == "!=" or v == ">" or v == "<" or v == ">=" or v == "<=")
+
+make parse_stmt(st):
+    t = pk(st)
+    line = t["line"]
+    when t["t"] == "KW" and t["v"] == "show":
+        nx(st)
+        exprs = [parse_expr(st)]
+        repeat when at_op(st, ","):
+            nx(st)
+            push(exprs, parse_expr(st))
+        n = nd("show", line)
+        n["exprs"] = exprs
+        give n
+    when t["t"] == "KW" and t["v"] == "make":
+        nx(st)
+        name = expect_t(st, "NAME")["v"]
+        expect_op(st, "(")
+        params = []
+        ptypes = []
+        when not at_op(st, ")"):
+            repeat when true:
+                p = expect_t(st, "NAME")["v"]
+                push(params, p)
+                when at_op(st, ":"):
+                    nx(st)
+                    push(ptypes, [p, expect_t(st, "NAME")["v"]])
+                when at_op(st, ","):
+                    nx(st)
+                else:
+                    stop
+        expect_op(st, ")")
+        expect_op(st, ":")
+        n = nd("make", line)
+        n["name"] = name
+        n["params"] = params
+        n["ptypes"] = ptypes
+        n["body"] = parse_ind_block(st)
+        give n
+    when t["t"] == "KW" and t["v"] == "give":
+        nx(st)
+        n = nd("give", line)
+        when pk(st)["t"] == "NEWLINE":
+            n["val"] = none
+        else:
+            n["val"] = parse_expr(st)
+        give n
+    when t["t"] == "KW" and t["v"] == "when":
+        nx(st)
+        cond = parse_expr(st)
+        expect_op(st, ":")
+        body = parse_ind_block(st)
+        other = []
+        skip_nl(st)
+        when at_kw(st, "else"):
+            nx(st)
+            when at_kw(st, "when"):
+                other = [parse_stmt(st)]
+            else:
+                expect_op(st, ":")
+                other = parse_ind_block(st)
+        n = nd("when", line)
+        n["cond"] = cond
+        n["body"] = body
+        n["other"] = other
+        give n
+    when t["t"] == "KW" and t["v"] == "repeat":
+        nx(st)
+        when not at_kw(st, "when"):
+            fail("repeat needs when")
+        nx(st)
+        cond = parse_expr(st)
+        expect_op(st, ":")
+        n = nd("repeat_when", line)
+        n["cond"] = cond
+        n["body"] = parse_ind_block(st)
+        give n
+    when t["t"] == "KW" and (t["v"] == "stop" or t["v"] == "skip"):
+        nx(st)
+        give nd(t["v"], line)
+    when t["t"] == "KW" and t["v"] == "loop":
+        nx(st)
+        save = st["pos"]
+        when pk(st)["t"] == "NAME":
+            var = nx(st)["v"]
+            when at_kw(st, "in"):
+                nx(st)
+                it = parse_expr(st)
+                expect_op(st, ":")
+                n = nd("loop_in", line)
+                n["var"] = var
+                n["it"] = it
+                n["body"] = parse_ind_block(st)
+                give n
+            st["pos"] = save
+        count = parse_expr(st)
+        when not at_kw(st, "times"):
+            fail("a loop needs times or in")
+        nx(st)
+        expect_op(st, ":")
+        n = nd("loop_times", line)
+        n["count"] = count
+        n["body"] = parse_ind_block(st)
+        give n
+    when t["t"] == "KW" and t["v"] == "kind":
+        nx(st)
+        name = expect_t(st, "NAME")["v"]
+        expect_op(st, ":")
+        body = parse_ind_block(st)
+        methods = []
+        loop s in body:
+            when s["k"] != "make":
+                fail("inside a kind, only make methods belong")
+            push(methods, s)
+        n = nd("kind", line)
+        n["name"] = name
+        n["methods"] = methods
+        give n
+    when t["t"] == "KW" and t["v"] == "attempt":
+        nx(st)
+        expect_op(st, ":")
+        body = parse_ind_block(st)
+        err = none
+        handler = []
+        skip_nl(st)
+        when at_kw(st, "failed"):
+            nx(st)
+            when pk(st)["t"] == "NAME":
+                err = nx(st)["v"]
+            expect_op(st, ":")
+            handler = parse_ind_block(st)
+        n = nd("attempt", line)
+        n["body"] = body
+        n["err"] = err
+        n["handler"] = handler
+        give n
+    when t["t"] == "KW" and t["v"] == "use":
+        nx(st)
+        n = nd("use", line)
+        n["mod"] = expect_t(st, "NAME")["v"]
+        give n
+    toks = st["toks"]
+    pos = st["pos"]
+    when t["t"] == "NAME" and pos + 3 < len(toks) and toks[pos + 1]["t"] == "OP" and toks[pos + 1]["v"] == ":" and toks[pos + 2]["t"] == "NAME" and toks[pos + 3]["t"] == "OP" and toks[pos + 3]["v"] == "=":
+        name = nx(st)["v"]
+        nx(st)
+        vtype = nx(st)["v"]
+        nx(st)
+        n = nd("assign", line)
+        tg = nd("name", line)
+        tg["name"] = name
+        n["target"] = tg
+        n["op"] = "="
+        n["val"] = parse_expr(st)
+        n["vtype"] = vtype
+        give n
+    expr = parse_expr(st)
+    when at_op(st, "=") or at_op(st, "+=") or at_op(st, "-=") or at_op(st, "*=") or at_op(st, "/="):
+        op = nx(st)["v"]
+        when not (expr["k"] == "name" or expr["k"] == "index" or expr["k"] == "attr"):
+            fail("you can only assign to a name, item or field")
+        root = expr
+        repeat when root["k"] == "index" or root["k"] == "attr":
+            root = root["obj"]
+        when root["k"] != "name":
+            fail("you can only assign into something held by a name")
+        n = nd("assign", line)
+        n["target"] = expr
+        n["op"] = op
+        n["val"] = parse_expr(st)
+        n["vtype"] = none
+        give n
+    n = nd("expr_stmt", line)
+    n["val"] = expr
+    give n
+
+make parse_expr(st):
+    give parse_or(st)
+
+make parse_or(st):
+    n = parse_and(st)
+    repeat when at_kw(st, "or"):
+        t = nx(st)
+        r = parse_and(st)
+        b = nd("bin", t["line"])
+        b["op"] = "or"
+        b["l"] = n
+        b["r"] = r
+        n = b
+    give n
+
+make parse_and(st):
+    n = parse_cmp(st)
+    repeat when at_kw(st, "and"):
+        t = nx(st)
+        r = parse_cmp(st)
+        b = nd("bin", t["line"])
+        b["op"] = "and"
+        b["l"] = n
+        b["r"] = r
+        n = b
+    give n
+
+make parse_cmp(st):
+    n = parse_add(st)
+    t = pk(st)
+    when t["t"] == "OP" and is_cmp_op(t["v"]):
+        nx(st)
+        r = parse_add(st)
+        b = nd("bin", t["line"])
+        b["op"] = t["v"]
+        b["l"] = n
+        b["r"] = r
+        n = b
+        t2 = pk(st)
+        when t2["t"] == "OP" and is_cmp_op(t2["v"]):
+            fail("comparisons do not chain in Sagion")
+    give n
+
+make parse_add(st):
+    n = parse_mul(st)
+    repeat when at_op(st, "+") or at_op(st, "-"):
+        t = nx(st)
+        r = parse_mul(st)
+        b = nd("bin", t["line"])
+        b["op"] = t["v"]
+        b["l"] = n
+        b["r"] = r
+        n = b
+    give n
+
+make parse_mul(st):
+    n = parse_unary(st)
+    repeat when at_op(st, "*") or at_op(st, "/") or at_op(st, "%"):
+        t = nx(st)
+        r = parse_unary(st)
+        b = nd("bin", t["line"])
+        b["op"] = t["v"]
+        b["l"] = n
+        b["r"] = r
+        n = b
+    give n
+
+make parse_unary(st):
+    t = pk(st)
+    when t["t"] == "OP" and t["v"] == "-":
+        nx(st)
+        u = nd("un", t["line"])
+        u["op"] = "-"
+        u["v"] = parse_unary(st)
+        give u
+    when t["t"] == "KW" and t["v"] == "not":
+        nx(st)
+        u = nd("un", t["line"])
+        u["op"] = "not"
+        u["v"] = parse_unary(st)
+        give u
+    give parse_postfix(st)
+
+make parse_postfix(st):
+    n = parse_atom(st)
+    repeat when true:
+        when at_op(st, "("):
+            nx(st)
+            args = []
+            when not at_op(st, ")"):
+                push(args, parse_expr(st))
+                repeat when at_op(st, ","):
+                    nx(st)
+                    push(args, parse_expr(st))
+            expect_op(st, ")")
+            c = nd("call", n["line"])
+            c["fn"] = n
+            c["args"] = args
+            n = c
+            skip
+        when at_op(st, "["):
+            nx(st)
+            idx = parse_expr(st)
+            expect_op(st, "]")
+            c = nd("index", n["line"])
+            c["obj"] = n
+            c["idx"] = idx
+            n = c
+            skip
+        when at_op(st, "."):
+            nx(st)
+            at = pk(st)
+            when not (at["t"] == "NAME" or at["t"] == "KW"):
+                fail("expected a name after a dot")
+            attr = nx(st)["v"]
+            c = nd("attr", n["line"])
+            c["obj"] = n
+            c["attr"] = attr
+            n = c
+            skip
+        stop
+    give n
+
+make parse_atom(st):
+    t = nx(st)
+    line = t["line"]
+    when t["t"] == "NUMBER":
+        n = nd("num", line)
+        n["val"] = t["v"]
+        n["raw"] = t["raw"]
+        give n
+    when t["t"] == "STRING":
+        n = nd("str", line)
+        n["val"] = t["v"]
+        give n
+    when t["t"] == "NAME":
+        n = nd("name", line)
+        n["name"] = t["v"]
+        give n
+    when t["t"] == "KW":
+        when t["v"] == "true":
+            n = nd("bool", line)
+            n["val"] = true
+            give n
+        when t["v"] == "false":
+            n = nd("bool", line)
+            n["val"] = false
+            give n
+        when t["v"] == "none":
+            give nd("none", line)
+        when t["v"] == "ask":
+            p = nx(st)
+            when p["t"] != "STRING":
+                fail("ask needs a question in quotes")
+            n = nd("ask", line)
+            n["prompt"] = p["v"]
+            give n
+        when t["v"] == "fetch":
+            u = nx(st)
+            when u["t"] != "STRING":
+                fail("fetch needs a web address in quotes")
+            when not at_kw(st, "as"):
+                fail("fetch needs as json")
+            nx(st)
+            when not at_kw(st, "json"):
+                fail("for now fetch supports as json")
+            nx(st)
+            n = nd("fetch", line)
+            n["url"] = u["v"]
+            give n
+        fail("that keyword cannot start a value here")
+    when t["t"] == "OP" and t["v"] == "(":
+        n = parse_expr(st)
+        expect_op(st, ")")
+        give n
+    when t["t"] == "OP" and t["v"] == "[":
+        items = []
+        when not at_op(st, "]"):
+            push(items, parse_expr(st))
+            repeat when at_op(st, ","):
+                nx(st)
+                push(items, parse_expr(st))
+        expect_op(st, "]")
+        n = nd("list", line)
+        n["items"] = items
+        give n
+    when t["t"] == "OP" and t["v"] == "{{":
+        pairs = []
+        when not at_op(st, "}}"):
+            k = parse_expr(st)
+            expect_op(st, ":")
+            v = parse_expr(st)
+            push(pairs, [k, v])
+            repeat when at_op(st, ","):
+                nx(st)
+                k2 = parse_expr(st)
+                expect_op(st, ":")
+                v2 = parse_expr(st)
+                push(pairs, [k2, v2])
+        expect_op(st, "}}")
+        n = nd("dict", line)
+        n["pairs"] = pairs
+        give n
+    fail("unexpected token in atom")
+    give nd("none", line)
+
+# ---------- canonical dump (DESIGN-stage4.md D2) ----------
+
+make esc(s):
+    bs = "\\"
+    dq = "\""
+    out = ""
+    k = 0
+    repeat when k < len(s):
+        ch = s[k]
+        when ch == bs:
+            out = out + bs + bs
+        else when ch == dq:
+            out = out + bs + dq
+        else when ch == "\n":
+            out = out + bs + "n"
+        else when ch == "\t":
+            out = out + bs + "t"
+        else:
+            out = out + ch
+        k = k + 1
+    give out
+
+make header(n):
+    k = n["k"]
+    base = k + "@" + text(n["line"])
+    when k == "num":
+        give base + " val=" + text(n["val"])
+    when k == "str":
+        give base + " val=\"" + esc(n["val"]) + "\""
+    when k == "name":
+        give base + " name=" + n["name"]
+    when k == "bool":
+        when n["val"]:
+            give base + " val=true"
+        give base + " val=false"
+    when k == "ask":
+        give base + " prompt=\"" + esc(n["prompt"]) + "\""
+    when k == "fetch":
+        give base + " url=\"" + esc(n["url"]) + "\""
+    when k == "make":
+        ps = "-"
+        when len(n["params"]) > 0:
+            ps = join(",", n["params"])
+        pt = "-"
+        when len(n["ptypes"]) > 0:
+            parts = []
+            loop pr in n["ptypes"]:
+                push(parts, pr[0] + ":" + pr[1])
+            pt = join(",", parts)
+        give base + " name=" + n["name"] + " params=" + ps + " ptypes=" + pt
+    when k == "loop_in":
+        give base + " var=" + n["var"]
+    when k == "kind":
+        give base + " name=" + n["name"]
+    when k == "attempt":
+        when n["err"] == none:
+            give base + " err=-"
+        give base + " err=" + n["err"]
+    when k == "use":
+        give base + " mod=" + n["mod"]
+    when k == "assign":
+        when n["vtype"] == none:
+            give base + " op=" + n["op"] + " vtype=-"
+        give base + " op=" + n["op"] + " vtype=" + n["vtype"]
+    when k == "bin" or k == "un":
+        give base + " op=" + n["op"]
+    when k == "attr":
+        give base + " attr=" + n["attr"]
+    give base
+
+make children(n):
+    k = n["k"]
+    when k == "program" or k == "make":
+        give n["body"]
+    when k == "show":
+        give n["exprs"]
+    when k == "give":
+        when n["val"] == none:
+            give []
+        give [n["val"]]
+    when k == "when":
+        give [n["cond"]] + n["body"] + n["other"]
+    when k == "repeat_when":
+        give [n["cond"]] + n["body"]
+    when k == "loop_times":
+        give [n["count"]] + n["body"]
+    when k == "loop_in":
+        give [n["it"]] + n["body"]
+    when k == "kind":
+        give n["methods"]
+    when k == "attempt":
+        give n["body"] + n["handler"]
+    when k == "assign":
+        give [n["target"], n["val"]]
+    when k == "expr_stmt":
+        give [n["val"]]
+    when k == "bin":
+        give [n["l"], n["r"]]
+    when k == "un":
+        give [n["v"]]
+    when k == "call":
+        give [n["fn"]] + n["args"]
+    when k == "index":
+        give [n["obj"], n["idx"]]
+    when k == "attr":
+        give [n["obj"]]
+    when k == "list":
+        give n["items"]
+    when k == "dict":
+        out = []
+        loop pr in n["pairs"]:
+            out = out + [pr[0], pr[1]]
+        give out
+    give []
+
+make dump(n, ind, box):
+    push(box["items"], ind + header(n))
+    loop c in children(n):
+        dump(c, ind + "  ", box)
+    give box
+
+
+# ---------- module entries ----------
+
+make parse_program(src):
+    st = {"toks": tokenize(src), "pos": 0}
+    prog = nd("program", 1)
+    prog["body"] = parse_block(st)
+    give prog
+
+make dump_program(src):
+    box = {"items": []}
+    dump(parse_program(src), "", box)
+    give join("\n", box["items"])

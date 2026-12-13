@@ -1,0 +1,171 @@
+# urlx - URL helpers, written in Sagion. ASCII profile.
+make hex_digit(n):
+    digits = "0123456789ABCDEF"
+    give digits[n]
+
+make char_code(ch):
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    codes = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
+    i = 0
+    repeat when i < len(letters):
+        when letters[i] == ch:
+            give codes[i]
+        i += 1
+    when ch == " ":
+        give 32
+    when ch == "-":
+        give 45
+    when ch == "_":
+        give 95
+    when ch == ".":
+        give 46
+    when ch == "~":
+        give 126
+    when ch == "@":
+        give 64
+    when ch == ":":
+        give 58
+    when ch == "/":
+        give 47
+    when ch == "?":
+        give 63
+    when ch == "&":
+        give 38
+    when ch == "=":
+        give 61
+    when ch == "+":
+        give 43
+    when ch == "%":
+        give 37
+    when ch == "#":
+        give 35
+    when ch == "!":
+        give 33
+    when ch == "$":
+        give 36
+    when ch == "'":
+        give 39
+    when ch == "(":
+        give 40
+    when ch == ")":
+        give 41
+    when ch == "*":
+        give 42
+    when ch == ",":
+        give 44
+    when ch == ";":
+        give 59
+    when ch == "[":
+        give 91
+    when ch == "]":
+        give 93
+    give 63
+
+make code_char(code):
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    codes = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
+    i = 0
+    repeat when i < len(codes):
+        when codes[i] == code:
+            give letters[i]
+        i += 1
+    when code == 32:
+        give " "
+    when code == 45:
+        give "-"
+    when code == 95:
+        give "_"
+    when code == 46:
+        give "."
+    when code == 126:
+        give "~"
+    when code == 64:
+        give "@"
+    when code == 58:
+        give ":"
+    when code == 47:
+        give "/"
+    when code == 63:
+        give "?"
+    when code == 38:
+        give "&"
+    when code == 61:
+        give "="
+    when code == 43:
+        give "+"
+    when code == 37:
+        give "%"
+    when code == 35:
+        give "#"
+    when code == 33:
+        give "!"
+    when code == 36:
+        give "$"
+    when code == 39:
+        give "'"
+    when code == 40:
+        give "("
+    when code == 41:
+        give ")"
+    when code == 42:
+        give "*"
+    when code == 44:
+        give ","
+    when code == 59:
+        give ";"
+    when code == 91:
+        give "["
+    when code == 93:
+        give "]"
+    give "?"
+
+make encode(s):
+    safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    out = ""
+    loop ch in s:
+        when contains(safe, ch):
+            out = out + ch
+        else:
+            code = char_code(ch)
+            out = out + "%" + hex_digit(floor(code / 16)) + hex_digit(code % 16)
+    give out
+
+make hex_value(ch):
+    digits = "0123456789ABCDEF"
+    upper_ch = upper(ch)
+    i = 0
+    repeat when i < len(digits):
+        when digits[i] == upper_ch:
+            give i
+        i += 1
+    give 0
+
+make decode(s):
+    out = ""
+    i = 0
+    repeat when i < len(s):
+        when s[i] == "%" and i + 2 < len(s):
+            code = hex_value(s[i + 1]) * 16 + hex_value(s[i + 2])
+            out = out + code_char(code)
+            i += 3
+        else when s[i] == "+":
+            out = out + " "
+            i += 1
+        else:
+            out = out + s[i]
+            i += 1
+    give out
+
+make query(data):
+    parts = []
+    loop k in data:
+        push(parts, encode(k) + "=" + encode(text(data[k])))
+    give join("&", parts)
+
+make parse_query(q):
+    out = {}
+    loop pair in split("&", q):
+        bits = split("=", pair)
+        when len(bits) == 2:
+            out[decode(bits[0])] = decode(bits[1])
+    give out

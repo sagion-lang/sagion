@@ -1,0 +1,12 @@
+# Sagion front-end, written in Sagion (Stage 4 slice 1).
+# Driver: reads input.sion and shows the canonical AST dump.
+# Lexer + parser + dump live in frontlib.sion (slice 2, B1).
+
+use frontlib
+use file
+src = file.read("input.sion")
+attempt:
+    show frontlib.dump_program(src)
+failed e:
+    show "FRONTEND-ERROR: " + frontlib.last_error()
+    bad = [][0]

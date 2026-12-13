@@ -1,0 +1,97 @@
+# tablex - row/table helpers, written in Sagion.
+# A table is a list of dict rows, like a tiny spreadsheet.
+make has_key(data, key):
+    loop k in data:
+        when k == key:
+            give true
+    give false
+
+make column(rows, field):
+    out = []
+    loop row in rows:
+        push(out, row[field])
+    give out
+
+make sum_field(rows, field):
+    total = 0
+    loop row in rows:
+        total += row[field]
+    give total
+
+make average_field(rows, field):
+    give sum_field(rows, field) / len(rows)
+
+make filter_equal(rows, field, wanted):
+    out = []
+    loop row in rows:
+        when row[field] == wanted:
+            push(out, row)
+    give out
+
+make filter_at_least(rows, field, minimum):
+    out = []
+    loop row in rows:
+        when row[field] >= minimum:
+            push(out, row)
+    give out
+
+make swap_rows(rows, a, b):
+    tmp = rows[a]
+    rows[a] = rows[b]
+    rows[b] = tmp
+
+make sort_rows_range(rows, field, lo, hi):
+    when lo >= hi:
+        give none
+    mid = floor((lo + hi) / 2)
+    swap_rows(rows, mid, hi)
+    pivot = rows[hi][field]
+    store = lo
+    scan = lo
+    repeat when scan < hi:
+        when rows[scan][field] < pivot:
+            swap_rows(rows, store, scan)
+            store += 1
+        scan += 1
+    swap_rows(rows, store, hi)
+    sort_rows_range(rows, field, lo, store - 1)
+    sort_rows_range(rows, field, store + 1, hi)
+    give none
+
+make sort_by_num(rows, field):
+    out = [none] * len(rows)
+    copy_i = 0
+    repeat when copy_i < len(rows):
+        out[copy_i] = rows[copy_i]
+        copy_i += 1
+    sort_rows_range(out, field, 0, len(out) - 1)
+    give out
+
+make group_sum(rows, group_field, value_field):
+    out = {}
+    loop row in rows:
+        key = text(row[group_field])
+        when has_key(out, key):
+            out[key] = out[key] + row[value_field]
+        else:
+            out[key] = row[value_field]
+    give out
+
+make group_count(rows, group_field):
+    out = {}
+    loop row in rows:
+        key = text(row[group_field])
+        when has_key(out, key):
+            out[key] = out[key] + 1
+        else:
+            out[key] = 1
+    give out
+
+make top_by_num(rows, field, count):
+    sorted_rows = sort_by_num(rows, field)
+    out = []
+    i = len(sorted_rows) - 1
+    repeat when i >= 0 and len(out) < count:
+        push(out, sorted_rows[i])
+        i -= 1
+    give out

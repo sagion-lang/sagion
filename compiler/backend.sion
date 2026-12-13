@@ -1,0 +1,3496 @@
+# Sagion back-end, written in Sagion (Stage 4; DESIGN-stage4-slice3.md).
+# Inference + LLVM IR text emission for the full surface. Driver:
+# backend [input.sion [output.ll]] (defaults input.sion / output.ll);
+# clang assembles the IR, runtime.c links. Mirrors the SPEC SS12
+# native profile. Self-hosting: this file compiles itself to a
+# fixpoint (tests/run_fixpoint_check.py).
+# House style: threaded state dicts, plain-dict ASTs, pure ASCII.
+
+use frontlib
+
+# ---------- errors ----------
+# fail_at / unsupported_at record into ERRBOX and raise; they never
+# print. Speculative inference catches these raises internally, so
+# printing here would leak thousands of caught errors to stdout
+# (found by the slice-3 self-compile probe). The driver prints the
+# recorded line once, only if the error escapes the compile.
+
+ERRBOX = {"set": false, "text": ""}
+
+make fail_at(line, code, msg):
+    ERRBOX["set"] = true
+    ERRBOX["text"] = "BACKEND-ERROR Line " + text(line) + " [" + code + "] - " + msg
+    bad = [][0]
+    give none
+
+make unsupported_at(line, what):
+    ERRBOX["set"] = true
+    ERRBOX["text"] = "BACKEND-UNSUPPORTED Line " + text(line) + ": " + what
+    bad = [][0]
+    give none
+
+# ---------- small helpers ----------
+
+make has(xs, x):
+    loop v in xs:
+        when v == x:
+            give true
+    give false
+
+make has_key(d, k):
+    loop key in d:
+        when key == k:
+            give true
+    give false
+
+make dcopy(d):
+    out = {}
+    loop k in d:
+        out[k] = d[k]
+    give out
+
+make is_num_t(t):
+    give t == "int" or t == "float"
+
+make is_rc(t):
+    give has(["text", "list", "alist", "dict", "any", "obj"], t)
+
+make rc_inc(t):
+    when t == "text":
+        give "sagion_str_incref"
+    when t == "list":
+        give "sagion_list_incref"
+    when t == "alist":
+        give "sagion_alist_incref"
+    when t == "dict":
+        give "sagion_dict_incref"
+    when t == "obj":
+        give "sagion_obj_inc"
+    give "sagion_val_incref"
+
+make rc_dec(t):
+    when t == "text":
+        give "sagion_str_decref"
+    when t == "list":
+        give "sagion_list_decref"
+    when t == "alist":
+        give "sagion_alist_decref"
+    when t == "dict":
+        give "sagion_dict_decref"
+    when t == "obj":
+        give "sagion_obj_dec"
+    give "sagion_val_decref"
+
+make llt(t):
+    when t == "int" or t == "none":
+        give "i64"
+    when t == "float":
+        give "double"
+    when t == "bool":
+        give "i1"
+    give "ptr"
+
+make art(t):
+    when t == "int" or t == "float":
+        give "a num"
+    when t == "text":
+        give "a text"
+    when t == "bool":
+        give "a bool"
+    when t == "list" or t == "alist":
+        give "a list"
+    when t == "dict":
+        give "a dictionary"
+    when t == "any":
+        give "an untyped value"
+    when t == "obj":
+        give "an object"
+    give "nothing"
+
+make builtins():
+    give ["len", "text", "num", "sum", "min", "max", "round", "abs", "sqrt", "floor", "ceil", "upper", "lower", "join", "range_list", "range", "contains", "starts_with", "split", "lines", "has", "trim", "replace", "starts", "push"]
+
+# ---------- inference state ----------
+# G = {"funcs": {name: sig}, "order": [names]}
+# sig = {"params": [[name, catOrNone], ...], "ret": catOrNone, "node": node}
+
+make cat(G, e, env):
+    k = e["k"]
+    when k == "num":
+        when is_float_raw(e["raw"]):
+            give "float"
+        give "int"
+    when k == "str":
+        give "text"
+    when k == "bool":
+        give "bool"
+    when k == "none":
+        give "none"
+    when k == "name":
+        nm = e["name"]
+        when has_key(env, nm):
+            give env[nm]
+        when G["in_make"] and has_key(G["prereg"], nm):
+            give "any"
+        when has_key(G["funcs"], nm):
+            unsupported_at(e["line"], "function values (storing or passing a make)")
+        when G["cur"] != "" and has_key(G["units"][G["cur"]]["vars"], nm):
+            give "any"
+        when has_kind(G, G["cur"], nm):
+            unsupported_at(e["line"], "using a kind name as a value")
+        when has(builtins(), nm):
+            give "any"
+        fail_at(e["line"], "E201", "'" + nm + "' isn't made yet. Make it before you use it.")
+    when k == "list":
+        allnum = true
+        loop it in e["items"]:
+            c = cat(G, it, env)
+            when not (is_num_t(c) or c == "none"):
+                allnum = false
+        when allnum:
+            give "list"
+        give "alist"
+    when k == "dict":
+        loop pr in e["pairs"]:
+            kc = cat(G, pr[0], env)
+            when not has(["int", "float", "text", "bool", "none", "any"], kc):
+                fail_at(pr[0]["line"], "E209", "that kind of value can't be a dictionary key")
+            cat(G, pr[1], env)
+        give "dict"
+    when k == "index":
+        t = cat(G, e["obj"], env)
+        when t == "list":
+            give "float"
+        when t == "text":
+            give "text"
+        when t == "any" or t == "dict" or t == "alist":
+            give "any"
+        fail_at(e["line"], "E305", "that kind of value can't be indexed")
+    when k == "attr":
+        when e["obj"]["k"] == "name":
+            tgt = resolve_mod(G, e["obj"]["name"])
+            when tgt != none:
+                when has_key(G["units"][tgt]["funcs"], e["attr"]):
+                    fail_at(e["line"], "E901", "'" + e["obj"]["name"] + "." + e["attr"] + "' is a module function - call it, don't read it")
+                when has_key(G["units"][tgt]["vars"], e["attr"]):
+                    give "any"
+                fail_at(e["line"], "E202", "module '" + tgt + "' has no '" + e["attr"] + "'")
+        oc = cat(G, e["obj"], env)
+        when oc == "dict" or oc == "any" or oc == "obj":
+            give "any"
+        unsupported_at(e["line"], "field/method access on that kind of value")
+    when k == "un":
+        when e["op"] == "not":
+            give "bool"
+        give cat(G, e["v"], env)
+    when k == "bin":
+        give cat_bin(G, e, env)
+    when k == "ask":
+        give "text"
+    when k == "fetch":
+        give "any"
+    when k == "call":
+        give call_cat(G, e, env)
+    unsupported_at(e["line"], "expressions of kind '" + k + "'")
+
+make is_float_raw(raw):
+    give contains(text(raw), ".")
+
+make cat_bin(G, e, env):
+    op = e["op"]
+    when op == "and" or op == "or":
+        give "bool"
+    when has(["==", "!=", "<", "<=", ">", ">="], op):
+        give "bool"
+    lt = cat(G, e["l"], env)
+    rt = cat(G, e["r"], env)
+    when lt == "any" or rt == "any":
+        give "any"
+    when op == "+" and (lt == "text" or rt == "text"):
+        give "text"
+    when op == "*" and lt == "text" and is_num_t(rt):
+        give "text"
+    when op == "*" and rt == "text" and is_num_t(lt):
+        give "text"
+    when op == "*" and lt == "list" and is_num_t(rt):
+        give "list"
+    when op == "*" and rt == "list" and is_num_t(lt):
+        give "list"
+    when op == "+" and lt == "list" and rt == "list":
+        give "list"
+    when op == "+" and (lt == "alist" or rt == "alist"):
+        give "alist"
+    when is_num_t(lt) and is_num_t(rt):
+        when op == "/":
+            give "float"
+        when lt == "float" or rt == "float":
+            give "float"
+        give "int"
+    when lt == "any" or rt == "any":
+        give "any"
+    fail_at(e["line"], "E305", "can't use '" + op + "' on " + lt + " and " + rt)
+
+make has_kind(G, unit, nm):
+    loop kk in G["kind_order"]:
+        kd = G["kinds"][kk]
+        when kd["unit"] == unit and kd["name"] == nm:
+            give true
+    give false
+
+make resolve_kind(G, unit, nm, line):
+    # Redefinition: identity is (unit, name, occurrence); a construct
+    # site binds lexically to the latest definition at or before it.
+    chosen = ""
+    loop kk in G["kind_order"]:
+        kd = G["kinds"][kk]
+        when kd["unit"] == unit and kd["name"] == nm:
+            when chosen == "":
+                chosen = kk
+            when kd["line"] <= line:
+                chosen = kk
+    give chosen
+
+make collect_kinds_stmts(G, stmts, unit):
+    loop st in stmts:
+        when st["k"] == "kind":
+            methods = {}
+            loop mn in st["methods"]:
+                params = []
+                loop pn in mn["params"]:
+                    lab = ptype_of(mn, pn)
+                    when lab == none:
+                        push(params, [pn, none])
+                    else:
+                        push(params, [pn, label_cat(lab)])
+                methods[mn["name"]] = {"params": params, "ret": none, "node": mn}
+            occ = 0
+            loop kk2 in G["kind_order"]:
+                kd0 = G["kinds"][kk2]
+                when kd0["unit"] == unit and kd0["name"] == st["name"]:
+                    occ = occ + 1
+            kkey = unit + "/" + st["name"] + "/" + text(occ)
+            push(G["kind_order"], kkey)
+            G["kinds"][kkey] = {"node": st, "unit": unit, "name": st["name"], "occ": occ, "line": st["line"], "methods": methods}
+        else:
+            when st["k"] != "make":
+                when has_key(st, "body"):
+                    collect_kinds_stmts(G, st["body"], unit)
+                when has_key(st, "other"):
+                    collect_kinds_stmts(G, st["other"], unit)
+                when has_key(st, "handler"):
+                    collect_kinds_stmts(G, st["handler"], unit)
+    give none
+
+make infer_kinds(G):
+    loop kname in G["kind_order"]:
+        kd = G["kinds"][kname]
+        set_unit(G, kd["unit"])
+        loop mname in kd["methods"]:
+            sig = kd["methods"][mname]
+            i = 0
+            loop pr in sig["params"]:
+                when pr[1] == none:
+                    seen = []
+                    loop c in G["all_calls"]:
+                        ok = false
+                        when c["fn"]["k"] == "attr" and c["fn"]["attr"] == mname:
+                            ok = true
+                        when mname == "start" and c["fn"]["k"] == "name" and c["fn"]["name"] == kd["name"]:
+                            ok = true
+                        when ok and i < len(c["args"]):
+                            attempt:
+                                cc = cat(G, c["args"][i], {})
+                                when cc != "any" and cc != "none" and not has(seen, cc):
+                                    push(seen, cc)
+                            failed e2:
+                                seen = seen
+                    pr[1] = resolve_seen(seen)
+                i = i + 1
+            box_widening_params(G, sig)
+            penv = {}
+            loop pr2 in sig["params"]:
+                penv[pr2[0]] = pr2[1]
+            penv["this"] = "obj"
+            fenv = penv
+            G["in_make"] = true
+            attempt:
+                fenv = block_top(G, sig["node"]["body"], penv, sig["node"]["params"])
+            failed e3:
+                fenv = penv
+            rbox = {"items": []}
+            loop gst in sig["node"]["body"]:
+                scan_gives_node(G, gst, fenv, mname, rbox)
+            G["in_make"] = false
+            sig["ret"] = resolve_ret(sig["node"], rbox["items"])
+    set_unit(G, "")
+    loop kname2 in G["kind_order"]:
+        kd2 = G["kinds"][kname2]
+        loop mname2 in kd2["methods"]:
+            r = kd2["methods"][mname2]["ret"]
+            when r == none:
+                r = "any"
+            when has_key(G["method_ret"], mname2):
+                when G["method_ret"][mname2] != r:
+                    G["method_ret"][mname2] = "any"
+            else:
+                G["method_ret"][mname2] = r
+    give none
+
+make resolve_mod(G, nm):
+    fu = G["units"][G["cur"]]["fuses"]
+    when has_key(fu, nm):
+        t = fu[nm]
+        when t != none and has_key(G["units"], t):
+            give t
+    give none
+
+make top_use(prog, mod):
+    loop st in prog["body"]:
+        when st["k"] == "use" and st["mod"] == mod:
+            give true
+    give false
+
+make call_cat(G, e, env):
+    fn = e["fn"]
+    when fn["k"] == "attr":
+        when fn["obj"]["k"] == "name" and has_key(G["powers"], fn["obj"]["name"]):
+            pmod = G["powers"][fn["obj"]["name"]]
+            pattr = fn["attr"]
+            pwant = -1
+            pret = "any"
+            when pmod == "file" and pattr == "read":
+                pwant = 1
+                pret = "text"
+            when pmod == "file" and pattr == "write":
+                pwant = 2
+                pret = "none"
+            when pmod == "web" and pattr == "fetch":
+                pwant = 1
+                pret = "any"
+            when pmod == "sys" and pattr == "args":
+                pwant = 0
+                pret = "alist"
+            when pmod == "sys" and pattr == "error":
+                pwant = 1
+                pret = "none"
+            when pmod == "sys" and pattr == "exit":
+                pwant = 1
+                pret = "none"
+            when pmod == "sys" and pattr == "env":
+                pwant = 1
+                pret = "any"
+            when pwant < 0:
+                fail_at(e["line"], "E202", "this data has no '" + pattr + "'")
+            when len(e["args"]) != pwant:
+                fail_at(e["line"], "E206", "'" + pattr + "' needs " + text(pwant) + " value(s) but got " + text(len(e["args"])))
+            give pret
+        when fn["obj"]["k"] == "name":
+            fu9 = G["units"][G["cur"]]["fuses"]
+            when has_key(fu9, fn["obj"]["name"]) and fu9[fn["obj"]["name"]] == none:
+                when G["in_make"] and not top_use(G["units"][G["cur"]]["prog"], fn["obj"]["name"]):
+                    fail_at(e["line"], "E201", "'" + fn["obj"]["name"] + "' isn't made yet. Make it before you use it.")
+                give "any"
+            tgt2 = resolve_mod(G, fn["obj"]["name"])
+            when tgt2 != none:
+                when G["in_make"] and not has_key(env, fn["obj"]["name"]) and not top_use(G["units"][G["cur"]]["prog"], fn["obj"]["name"]):
+                    fail_at(e["line"], "E201", "'" + fn["obj"]["name"] + "' isn't made yet. Make it before you use it.")
+                when has_key(G["units"][tgt2]["funcs"], fn["attr"]):
+                    msig = G["units"][tgt2]["funcs"][fn["attr"]]
+                    when len(e["args"]) != len(msig["params"]):
+                        fail_at(e["line"], "E206", "'" + fn["attr"] + "' needs " + text(len(msig["params"])) + " value(s) but got " + text(len(e["args"])))
+                    when msig["ret"] == none:
+                        give "any"
+                    give msig["ret"]
+                when has_key(G["units"][tgt2]["vars"], fn["attr"]):
+                    unsupported_at(e["line"], "calling a value held in data (function values)")
+                fail_at(e["line"], "E202", "module '" + tgt2 + "' has no '" + fn["attr"] + "'")
+        oc = cat(G, fn["obj"], env)
+        when oc == "any":
+            give "any"
+        when oc == "obj":
+            when has_key(G["method_ret"], fn["attr"]):
+                give G["method_ret"][fn["attr"]]
+            give "any"
+        when oc == "dict":
+            unsupported_at(e["line"], "calling a value held in data (function values)")
+        unsupported_at(e["line"], "method calls on that kind of value")
+    when fn["k"] != "name":
+        unsupported_at(e["line"], "calling a computed value")
+    nm = fn["name"]
+    when has_kind(G, G["cur"], nm):
+        kd = G["kinds"][resolve_kind(G, G["cur"], nm, e["line"])]
+        when has_key(kd["methods"], "start"):
+            ssig = kd["methods"]["start"]
+            when len(e["args"]) != len(ssig["params"]):
+                fail_at(e["line"], "E206", "'" + nm + "' needs " + text(len(ssig["params"])) + " value(s) but got " + text(len(e["args"])))
+        else:
+            when len(e["args"]) != 0:
+                fail_at(e["line"], "E206", "'" + nm + "' needs 0 value(s) but got " + text(len(e["args"])))
+        give "obj"
+    when has_key(G["funcs"], nm):
+        sig = G["funcs"][nm]
+        when len(e["args"]) != len(sig["params"]):
+            fail_at(e["line"], "E206", "'" + nm + "' needs " + text(len(sig["params"])) + " value(s) but got " + text(len(e["args"])))
+        when sig["ret"] == none:
+            give "any"
+        give sig["ret"]
+    when nm == "len":
+        give "int"
+    when nm == "text":
+        give "text"
+    when nm == "num":
+        when len(e["args"]) > 0:
+            ac = cat(G, e["args"][0], env)
+            when ac == "text" or ac == "any":
+                give "any"
+        give "float"
+    when has(["upper", "lower", "trim", "replace"], nm):
+        give "text"
+    when has(["sum", "abs", "sqrt", "floor", "ceil", "min", "max"], nm):
+        loop na in e["args"]:
+            when cat(G, na, env) == "any":
+                give "any"
+        give "float"
+    when nm == "round":
+        give "int"
+    when has(["contains", "has", "starts_with", "starts"], nm):
+        give "bool"
+    when nm == "split" or nm == "lines":
+        give "alist"
+    when nm == "range" or nm == "range_list":
+        give "list"
+    when nm == "join":
+        give "text"
+    when nm == "push":
+        when len(e["args"]) != 2:
+            fail_at(e["line"], "E304", "push() needs a list and a value")
+        give "none"
+    when has(builtins(), nm):
+        unsupported_at(e["line"], "the builtin '" + nm + "'")
+    when has_key(env, nm):
+        fail_at(e["line"], "E207", "that isn't something you can run")
+    fail_at(e["line"], "E201", "'" + nm + "' isn't made yet. Make it before you use it.")
+
+# ---------- inference: statements ----------
+
+make join_type(a, b):
+    when a == none or a == "none":
+        give b
+    when b == none or b == "none" or a == b:
+        give a
+    when is_num_t(a) and is_num_t(b):
+        when a == "float" or b == "float":
+            give "float"
+        give "int"
+    when (a == "list" and b == "alist") or (a == "alist" and b == "list"):
+        give "alist"
+    give "any"
+
+make block(G, stmts, env):
+    env = dcopy(env)
+    loop st in stmts:
+        stmt(G, st, env)
+    give env
+
+# push slice (2026-12-13), mirroring sagionc.py: alias groups over
+# plain b = a assignments, hetero push/index-write widening of the
+# whole group, params boxed instead of widened.
+make alias_find(parent, x):
+    when not has_key(parent, x):
+        parent[x] = x
+    root = x
+    repeat when parent[root] != root:
+        root = parent[root]
+    give root
+
+make alias_walk(n, parent):
+    when n["k"] == "make" or n["k"] == "kind":
+        give none
+    when n["k"] == "assign" and n["op"] == "=" and n["target"]["k"] == "name" and n["val"]["k"] == "name":
+        ra = alias_find(parent, n["target"]["name"])
+        rb = alias_find(parent, n["val"]["name"])
+        when ra != rb:
+            parent[rb] = ra
+    loop c in frontlib.children(n):
+        alias_walk(c, parent)
+    give none
+
+make alias_groups(stmts):
+    parent = {}
+    loop st in stmts:
+        alias_walk(st, parent)
+    groups = {}
+    loop nm in parent:
+        r = alias_find(parent, nm)
+        when not has_key(groups, r):
+            groups[r] = []
+        groups[r] = groups[r] + [nm]
+    out = {}
+    loop nm2 in parent:
+        out[nm2] = groups[alias_find(parent, nm2)]
+    give out
+
+make elem_cat(G, e, env):
+    c = "any"
+    attempt:
+        c = cat(G, e, env)
+    failed err:
+        c = "any"
+    give c
+
+make hetero_walk(G, n, env, tbox):
+    when n["k"] == "make" or n["k"] == "kind":
+        give none
+    when n["k"] == "call" and n["fn"]["k"] == "name" and n["fn"]["name"] == "push" and not has_key(G["funcs"], "push") and len(n["args"]) == 2 and n["args"][0]["k"] == "name" and not is_num_t(elem_cat(G, n["args"][1], env)):
+        when not has(tbox["items"], n["args"][0]["name"]):
+            push(tbox["items"], n["args"][0]["name"])
+    when n["k"] == "assign" and n["target"]["k"] == "index" and n["target"]["obj"]["k"] == "name":
+        vc = elem_cat(G, n["val"], env)
+        when not is_num_t(vc) and vc != "none":
+            when not has(tbox["items"], n["target"]["obj"]["name"]):
+                push(tbox["items"], n["target"]["obj"]["name"])
+    loop c in frontlib.children(n):
+        hetero_walk(G, c, env, tbox)
+    give none
+
+make hetero_targets(G, stmts, env):
+    tbox = {"items": []}
+    loop st in stmts:
+        hetero_walk(G, st, env, tbox)
+    give tbox["items"]
+
+make widen_env(G, env, targets):
+    loop nm in targets:
+        members = [nm]
+        when has_key(G["alias_cur"], nm):
+            members = G["alias_cur"][nm]
+        loop m in members:
+            when not has(G["cur_params"], m) and has_key(env, m) and env[m] == "list":
+                env[m] = "alist"
+    give none
+
+make box_widening_params(G, sig):
+    haslist = false
+    loop pr in sig["params"]:
+        when pr[1] == "list":
+            haslist = true
+    when not haslist:
+        give none
+    env = {}
+    loop pr2 in sig["params"]:
+        env[pr2[0]] = pr2[1]
+    groups = alias_groups(sig["node"]["body"])
+    targets = hetero_targets(G, sig["node"]["body"], env)
+    widened = []
+    loop nm in targets:
+        members = [nm]
+        when has_key(groups, nm):
+            members = groups[nm]
+        loop m in members:
+            when not has(widened, m):
+                push(widened, m)
+    loop pr3 in sig["params"]:
+        when pr3[1] == "list" and has(widened, pr3[0]):
+            pr3[1] = "any"
+    give none
+
+make block_top(G, stmts, env, params):
+    prev_alias = G["alias_cur"]
+    prev_params = G["cur_params"]
+    G["alias_cur"] = alias_groups(stmts)
+    G["cur_params"] = params
+    env_cur = env
+    result = env
+    env1 = env
+    i = 0
+    done = false
+    repeat when i < 4 and not done:
+        env1 = block(G, stmts, env_cur)
+        widened = dcopy(env1)
+        widen_env(G, widened, hetero_targets(G, stmts, env1))
+        when widened != env1:
+            env_cur = widened
+        else when i == 0 and env1 != env:
+            env_cur = env1
+        else:
+            result = env1
+            done = true
+        i = i + 1
+    when not done:
+        result = env1
+    G["alias_cur"] = prev_alias
+    G["cur_params"] = prev_params
+    give result
+
+make assign_type(G, st, env):
+    nm = st["target"]["name"]
+    vt = cat(G, st["val"], env)
+    when G["in_make"] and not has_key(env, nm) and has_key(G["prereg"], nm):
+        give "any"
+    when G["cur"] != "" and not has_key(env, nm) and has_key(G["units"][G["cur"]]["vars"], nm):
+        give "any"
+    when st["op"] != "=":
+        when not has_key(env, nm):
+            fail_at(st["line"], "E201", "'" + nm + "' isn't made yet. Make it before you use it.")
+        vt = env[nm]
+    label = st["vtype"]
+    when label != none:
+        when label == "num":
+            when not (is_num_t(vt) or vt == "none" or vt == "any"):
+                fail_at(st["line"], "E302", "'" + nm + "' needs to be a num, but it is " + art(vt))
+            env[nm] = "float"
+            give env[nm]
+        want = "any"
+        when label == "text":
+            want = "text"
+        when label == "bool":
+            want = "bool"
+        when label == "list":
+            want = "list"
+        when label == "text" or label == "bool" or label == "list":
+            when not (vt == want or vt == "none" or vt == "any"):
+                fail_at(st["line"], "E302", "'" + nm + "' needs to be a " + label + ", but it is " + art(vt))
+        env[nm] = want
+        give env[nm]
+    when not has_key(env, nm) or env[nm] == "none":
+        env[nm] = vt
+        give env[nm]
+    cur = env[nm]
+    when vt == "none" or vt == "any":
+        give cur
+    when cur == "any":
+        give cur
+    when is_num_t(cur) and is_num_t(vt):
+        when cur == "float" or vt == "float":
+            env[nm] = "float"
+        else:
+            env[nm] = "int"
+        give env[nm]
+    when cur == "list" and vt == "alist":
+        env[nm] = "alist"
+        give env[nm]
+    when cur == "alist" and vt == "list":
+        give cur
+    when cur != vt:
+        fail_at(st["line"], "E302", "'" + nm + "' is " + art(cur) + " - it can't become " + art(vt) + " (type locked at compile time, SPEC SS7)")
+    give env[nm]
+
+make stmt(G, st, env):
+    k = st["k"]
+    when k == "make" or k == "kind":
+        give none
+    widen_env(G, env, hetero_targets(G, [st], env))
+    when k == "use":
+        env[st["mod"]] = "dict"
+        give none
+    when k == "show":
+        loop e in st["exprs"]:
+            cat(G, e, env)
+        give none
+    when k == "expr_stmt":
+        cat(G, st["val"], env)
+        give none
+    when k == "assign":
+        tg = st["target"]
+        when tg["k"] == "index":
+            oc = cat(G, tg["obj"], env)
+            when not has(["list", "alist", "dict", "any"], oc):
+                unsupported_at(st["line"], "index assignment on that kind of value")
+            cat(G, tg["idx"], env)
+            vc = cat(G, st["val"], env)
+            when oc == "list" and not (is_num_t(vc) or vc == "none") and tg["obj"]["k"] == "name" and not has(G["cur_params"], tg["obj"]["name"]):
+                env[tg["obj"]["name"]] = "alist"
+            give none
+        when tg["k"] == "attr":
+            oc2 = cat(G, tg["obj"], env)
+            when not (oc2 == "dict" or oc2 == "any" or oc2 == "obj"):
+                unsupported_at(st["line"], "field assignment on that kind of value")
+            cat(G, st["val"], env)
+            give none
+        assign_type(G, st, env)
+        give none
+    when k == "when":
+        cat(G, st["cond"], env)
+        benv = block(G, st["body"], env)
+        oenv = env
+        when len(st["other"]) > 0:
+            oenv = block(G, st["other"], env)
+        else:
+            oenv = dcopy(env)
+        names = []
+        loop n1 in benv:
+            when not has(names, n1):
+                push(names, n1)
+        loop n2 in oenv:
+            when not has(names, n2):
+                push(names, n2)
+        loop nm in names:
+            hb = has_key(benv, nm)
+            ho = has_key(oenv, nm)
+            when not hb or not ho:
+                when hb:
+                    env[nm] = benv[nm]
+                else:
+                    env[nm] = oenv[nm]
+                skip
+            bt = benv[nm]
+            ot = oenv[nm]
+            when bt == ot:
+                env[nm] = bt
+            else when is_num_t(bt) and is_num_t(ot):
+                when bt == "float" or ot == "float":
+                    env[nm] = "float"
+                else:
+                    env[nm] = "int"
+            else when bt == "none":
+                env[nm] = ot
+            else when ot == "none":
+                env[nm] = bt
+            else when (bt == "list" and ot == "alist") or (bt == "alist" and ot == "list"):
+                env[nm] = "alist"
+            else:
+                env[nm] = "any"
+        give none
+    when k == "loop_times":
+        cc = cat(G, st["count"], env)
+        when not (is_num_t(cc) or cc == "any"):
+            fail_at(st["line"], "E204", "loop count must be a number")
+        benv = block(G, st["body"], env)
+        loop n3 in benv:
+            when has_key(env, n3):
+                env[n3] = join_type(env[n3], benv[n3])
+            else:
+                env[n3] = benv[n3]
+        give none
+    when k == "repeat_when":
+        cat(G, st["cond"], env)
+        benv2 = block(G, st["body"], env)
+        loop n4 in benv2:
+            when has_key(env, n4):
+                env[n4] = join_type(env[n4], benv2[n4])
+            else:
+                env[n4] = benv2[n4]
+        give none
+    when k == "loop_in":
+        it = cat(G, st["it"], env)
+        when it == "int" or it == "float" or it == "bool" or it == "none":
+            fail_at(st["line"], "E204", "can't loop over that kind of value - loop works on a list, text, or dictionary")
+        child = dcopy(env)
+        when it == "list":
+            child[st["var"]] = "float"
+        else when it == "text":
+            child[st["var"]] = "text"
+        else:
+            child[st["var"]] = "any"
+        benv3 = block(G, st["body"], child)
+        loop n5 in benv3:
+            when n5 != st["var"]:
+                when has_key(env, n5):
+                    env[n5] = join_type(env[n5], benv3[n5])
+                else:
+                    env[n5] = benv3[n5]
+        give none
+    when k == "attempt":
+        benv = block(G, st["body"], env)
+        loop bn in benv:
+            when has_key(env, bn):
+                env[bn] = join_type(env[bn], benv[bn])
+            else:
+                env[bn] = benv[bn]
+        when len(st["handler"]) > 0:
+            henv = dcopy(env)
+            when st["err"] != none:
+                henv[st["err"]] = "text"
+            henv2 = block(G, st["handler"], henv)
+            loop hn in env:
+                when has_key(henv2, hn):
+                    env[hn] = join_type(env[hn], henv2[hn])
+        give none
+    when k == "give":
+        when st["val"] != none:
+            cat(G, st["val"], env)
+        give none
+    when k == "stop" or k == "skip":
+        give none
+    unsupported_at(st["line"], "statements of kind '" + k + "'")
+
+# ---------- inference: signature collection ----------
+
+make ptype_of(st, pname):
+    out = none
+    loop pr in st["ptypes"]:
+        when pr[0] == pname:
+            out = pr[1]
+    give out
+
+make label_cat(label):
+    when label == "num":
+        give "float"
+    when label == "text":
+        give "text"
+    when label == "bool":
+        give "bool"
+    when label == "list":
+        give "list"
+    give "any"
+
+make collect_calls_node(n, cbox):
+    when n["k"] == "call":
+        push(cbox["items"], n)
+    loop c in frontlib.children(n):
+        collect_calls_node(c, cbox)
+    give none
+
+make resolve_seen(seen):
+    when len(seen) == 0:
+        give "any"
+    allnum = true
+    loop c in seen:
+        when not is_num_t(c):
+            allnum = false
+    when allnum:
+        when has(seen, "float"):
+            give "float"
+        give "int"
+    when len(seen) == 1:
+        give seen[0]
+    when len(seen) == 2 and has(seen, "list") and has(seen, "alist"):
+        give "alist"
+    give "any"
+
+make collect_global_names(n, G, accbox):
+    when n["k"] == "name" and has_key(G["prereg"], n["name"]):
+        when not has(accbox["items"], n["name"]):
+            push(accbox["items"], n["name"])
+    loop c in frontlib.children(n):
+        collect_global_names(c, G, accbox)
+    give none
+
+make has_self(e, fname):
+    when e["k"] == "call" and e["fn"]["k"] == "name" and e["fn"]["name"] == fname:
+        give true
+    loop c in frontlib.children(e):
+        when has_self(c, fname):
+            give true
+    give false
+
+make scan_gives_node(G, n, env, fname, rbox):
+    when n["k"] == "loop_in":
+        child = {}
+        loop ek in env:
+            child[ek] = env[ek]
+        itc = "any"
+        attempt:
+            itc = cat(G, n["it"], env)
+        failed e7:
+            itc = "any"
+        when itc == "list":
+            child[n["var"]] = "float"
+        else when itc == "text":
+            child[n["var"]] = "text"
+        else:
+            child[n["var"]] = "any"
+        loop lst in n["body"]:
+            scan_gives_node(G, lst, child, fname, rbox)
+        give none
+    when n["k"] == "give" and n["val"] != none:
+        when not has_self(n["val"], fname):
+            attempt:
+                push(rbox["items"], cat(G, n["val"], env))
+            failed e:
+                rbox = rbox
+    loop c in frontlib.children(n):
+        scan_gives_node(G, c, env, fname, rbox)
+    give none
+
+make register_funcs(G, body):
+    loop st in body:
+        when st["k"] == "make":
+            params = []
+            loop pn in st["params"]:
+                lab = ptype_of(st, pn)
+                when lab == none:
+                    push(params, [pn, none])
+                else:
+                    push(params, [pn, label_cat(lab)])
+            G["funcs"][st["name"]] = {"params": params, "ret": none, "node": st}
+            push(G["order"], st["name"])
+    give none
+
+make collect_funcs(G, body):
+    register_funcs(G, body)
+    infer_funcs(G, body)
+    give none
+
+make infer_funcs(G, body):
+    when G["cur"] != "":
+        env0 = {}
+        loop pnm in G["prereg"]:
+            env0[pnm] = "any"
+        attempt:
+            G["units"][G["cur"]]["vars"] = block_top(G, body, env0, [])
+        failed e9:
+            G["units"][G["cur"]]["vars"] = {}
+    cbox = {"items": []}
+    loop bst in body:
+        collect_calls_node(bst, cbox)
+    calls = cbox["items"]
+    when G["cur"] != "":
+        loop ac in G["all_calls"]:
+            push(calls, ac)
+    loop fname in G["order"]:
+        sig = G["funcs"][fname]
+        i = 0
+        loop pr in sig["params"]:
+            when pr[1] == none:
+                seen = []
+                loop c in calls:
+                    when i < len(c["args"]) and ((c["fn"]["k"] == "name" and c["fn"]["name"] == fname) or (G["cur"] != "" and c["fn"]["k"] == "attr" and c["fn"]["obj"]["k"] == "name" and c["fn"]["obj"]["name"] == G["cur"] and c["fn"]["attr"] == fname)):
+                        attempt:
+                            cc = cat(G, c["args"][i], {})
+                            when cc != "any" and cc != "none" and not has(seen, cc):
+                                push(seen, cc)
+                        failed e2:
+                            seen = seen
+                pr[1] = resolve_seen(seen)
+            i = i + 1
+    loop fname9 in G["order"]:
+        box_widening_params(G, G["funcs"][fname9])
+    loop fname2 in G["order"]:
+        sig2 = G["funcs"][fname2]
+        env = {}
+        loop pr2 in sig2["params"]:
+            env[pr2[0]] = pr2[1]
+        fenv = env
+        G["in_make"] = true
+        attempt:
+            fenv = block_top(G, sig2["node"]["body"], env, sig2["node"]["params"])
+        failed e3:
+            fenv = env
+        rbox = {"items": []}
+        loop gst in sig2["node"]["body"]:
+            scan_gives_node(G, gst, fenv, fname2, rbox)
+        G["in_make"] = false
+        sig2["ret"] = resolve_ret(sig2["node"], rbox["items"])
+
+make resolve_ret(node, rets):
+    when has(rets, "any"):
+        give "any"
+    rs = []
+    loop r in rets:
+        when r != "none":
+            push(rs, r)
+    when len(rs) == 0:
+        hasgive = false
+        loop st in node["body"]:
+            when st["k"] == "give":
+                hasgive = true
+        when not hasgive:
+            give "none"
+        give "int"
+    allnum = true
+    loop r2 in rs:
+        when not is_num_t(r2):
+            allnum = false
+    when allnum:
+        when has(rs, "float"):
+            give "float"
+        give "int"
+    distinct = []
+    loop r3 in rs:
+        when not has(distinct, r3):
+            push(distinct, r3)
+    when len(distinct) == 1:
+        give distinct[0]
+    when len(distinct) == 2 and has(distinct, "list") and has(distinct, "alist"):
+        give "alist"
+    give "any"
+
+# ---------- codegen: builder machinery ----------
+# b = {"out": [], "allocs": [], "n": 0, "blk": 0, "term": false,
+#      "cur": "", "allocas": {}, "loops": [], "exit": "exit.0",
+#      "ret_slot": "", "ret_cat": "none", "is_main": false}
+
+make emit(b, s):
+    when not b["term"]:
+        push(b["out"], "  " + s)
+    give none
+
+make fresh(b):
+    b["n"] = b["n"] + 1
+    give "%t." + text(b["n"])
+
+make new_block(b, base):
+    b["blk"] = b["blk"] + 1
+    give base + "." + text(b["blk"])
+
+make to_block(b, label):
+    push(b["out"], label + ":")
+    b["term"] = false
+    b["cur"] = label
+    give none
+
+make br(b, label):
+    emit(b, "br label %" + label)
+    b["term"] = true
+    give none
+
+make cbr(b, c, l1, l2):
+    emit(b, "br i1 " + c + ", label %" + l1 + ", label %" + l2)
+    b["term"] = true
+    give none
+
+make callv(b, retty, fnname, args):
+    t = fresh(b)
+    emit(b, t + " = call " + retty + " @" + fnname + "(" + args + ")")
+    give t
+
+make callvoid(b, fnname, args):
+    emit(b, "call void @" + fnname + "(" + args + ")")
+    give none
+
+make targ(v, t):
+    give llt(t) + " " + v
+
+make release(b, v, t):
+    when is_rc(t):
+        callvoid(b, rc_dec(t), "ptr " + v)
+    give none
+
+make incref(b, v, t):
+    when is_rc(t):
+        callvoid(b, rc_inc(t), "ptr " + v)
+    give none
+
+# ---------- codegen: string globals ----------
+
+make llvm_esc(s):
+    specials = {"\n": "\\0A", "\t": "\\09", "\"": "\\22", "\\": "\\5C"}
+    printable = " !#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{{|}}~"
+    out = ""
+    loop c in s:
+        when has_key(specials, c):
+            out = out + specials[c]
+        else when contains(printable, c):
+            out = out + c
+        else:
+            out = out + c
+    give out
+
+make g_str(G, s):
+    when has_key(G["strs"], s):
+        give G["strs"][s]
+    nm = ".str" + text(G["strn"])
+    G["strn"] = G["strn"] + 1
+    G["strs"][s] = nm
+    push(G["strdefs"], "@" + nm + " = private constant [" + text(len(s) + 1) + " x i8] c\"" + llvm_esc(s) + "\\00\"")
+    give nm
+
+make str_ptr(b, G, s):
+    nm = g_str(G, s)
+    p = fresh(b)
+    emit(b, p + " = getelementptr [" + text(len(s) + 1) + " x i8], ptr @" + nm + ", i64 0, i64 0")
+    give p
+
+make str_lit(b, G, s):
+    p = str_ptr(b, G, s)
+    give callv(b, "ptr", "sagion_str_new", "ptr " + p + ", i64 " + text(len(s)))
+
+# ---------- codegen: value helpers ----------
+
+make zero(b, G, t):
+    when t == "int" or t == "none":
+        give "0"
+    when t == "float":
+        give "0.0"
+    when t == "bool":
+        give "0"
+    when t == "text":
+        give str_lit(b, G, "")
+    when t == "list":
+        give callv(b, "ptr", "sagion_list_new", "")
+    when t == "any":
+        give callv(b, "ptr", "sagion_val_none", "")
+    when t == "dict":
+        give callv(b, "ptr", "sagion_dict_new", "")
+    when t == "alist":
+        give callv(b, "ptr", "sagion_alist_new", "")
+    give "null"
+
+make box(b, G, v, t):
+    when t == "any":
+        callvoid(b, "sagion_val_incref", "ptr " + v)
+        give v
+    when t == "int":
+        give callv(b, "ptr", "sagion_val_int", "i64 " + v)
+    when t == "float":
+        give callv(b, "ptr", "sagion_val_float", "double " + v)
+    when t == "bool":
+        z = fresh(b)
+        emit(b, z + " = zext i1 " + v + " to i64")
+        give callv(b, "ptr", "sagion_val_bool", "i64 " + z)
+    when t == "text":
+        callvoid(b, "sagion_str_incref", "ptr " + v)
+        give callv(b, "ptr", "sagion_val_text", "ptr " + v)
+    when t == "list":
+        callvoid(b, "sagion_list_incref", "ptr " + v)
+        give callv(b, "ptr", "sagion_val_list", "ptr " + v)
+    when t == "alist":
+        callvoid(b, "sagion_alist_incref", "ptr " + v)
+        give callv(b, "ptr", "sagion_val_alist", "ptr " + v)
+    when t == "dict":
+        callvoid(b, "sagion_dict_incref", "ptr " + v)
+        give callv(b, "ptr", "sagion_val_dict", "ptr " + v)
+    when t == "obj":
+        callvoid(b, "sagion_obj_inc", "ptr " + v)
+        give callv(b, "ptr", "sagion_val_obj", "ptr " + v)
+    give callv(b, "ptr", "sagion_val_none", "")
+
+make convert(b, G, v, frm, to, line):
+    when frm == to:
+        give v
+    when to == "any":
+        give box(b, G, v, frm)
+    when frm == "any":
+        ln = text(line)
+        when to == "int":
+            give callv(b, "i64", "sagion_unbox_int", "ptr " + v + ", i64 " + ln)
+        when to == "float":
+            give callv(b, "double", "sagion_unbox_float", "ptr " + v + ", i64 " + ln)
+        when to == "text":
+            give callv(b, "ptr", "sagion_unbox_text", "ptr " + v + ", i64 " + ln)
+        when to == "bool":
+            u = callv(b, "i64", "sagion_unbox_bool", "ptr " + v)
+            r = fresh(b)
+            emit(b, r + " = icmp ne i64 " + u + ", 0")
+            give r
+        when to == "alist":
+            give callv(b, "ptr", "sagion_unbox_alist", "ptr " + v + ", i64 " + ln)
+        when to == "dict":
+            give callv(b, "ptr", "sagion_unbox_dict", "ptr " + v + ", i64 " + ln)
+        when to == "obj":
+            give callv(b, "ptr", "sagion_unbox_obj", "ptr " + v + ", i64 " + ln)
+        when to == "list":
+            give callv(b, "ptr", "sagion_unbox_alist", "ptr " + v + ", i64 " + ln)
+        give v
+    when frm == "list" and to == "alist":
+        give callv(b, "ptr", "sagion_list_to_alist", "ptr " + v)
+    when frm == "none":
+        give zero(b, G, to)
+    when frm == "int" and to == "float":
+        r2 = fresh(b)
+        emit(b, r2 + " = sitofp i64 " + v + " to double")
+        give r2
+    when frm == "float" and to == "int":
+        r3 = fresh(b)
+        emit(b, r3 + " = fptosi double " + v + " to i64")
+        give r3
+    when frm == "bool" and to == "int":
+        r4 = fresh(b)
+        emit(b, r4 + " = zext i1 " + v + " to i64")
+        give r4
+    when frm == "bool" and to == "float":
+        z2 = fresh(b)
+        emit(b, z2 + " = zext i1 " + v + " to i64")
+        r5 = fresh(b)
+        emit(b, r5 + " = sitofp i64 " + z2 + " to double")
+        give r5
+    when to == "text":
+        give to_text(b, G, v, frm)
+    give v
+
+make to_text(b, G, v, t):
+    when t == "text":
+        give v
+    when t == "int":
+        give callv(b, "ptr", "sagion_str_from_int", "i64 " + v)
+    when t == "float":
+        give callv(b, "ptr", "sagion_str_from_float", "double " + v)
+    when t == "bool":
+        z = fresh(b)
+        emit(b, z + " = zext i1 " + v + " to i64")
+        give callv(b, "ptr", "sagion_str_from_bool", "i64 " + z)
+    when t == "list":
+        give callv(b, "ptr", "sagion_str_from_list", "ptr " + v)
+    when t == "any":
+        give callv(b, "ptr", "sagion_val_render", "ptr " + v)
+    when t == "dict" or t == "alist" or t == "obj":
+        bv = box(b, G, v, t)
+        r = callv(b, "ptr", "sagion_val_render", "ptr " + bv)
+        callvoid(b, "sagion_val_decref", "ptr " + bv)
+        give r
+    give str_lit(b, G, "none")
+
+make truthy(b, G, v, t):
+    when t == "bool":
+        give v
+    when t == "int":
+        r = fresh(b)
+        emit(b, r + " = icmp ne i64 " + v + ", 0")
+        give r
+    when t == "float":
+        r2 = fresh(b)
+        emit(b, r2 + " = fcmp one double " + v + ", 0.0")
+        give r2
+    when t == "text":
+        n = callv(b, "i64", "sagion_str_len", "ptr " + v)
+        r3 = fresh(b)
+        emit(b, r3 + " = icmp sgt i64 " + n + ", 0")
+        give r3
+    when t == "list":
+        n2 = callv(b, "i64", "sagion_list_len", "ptr " + v)
+        r4 = fresh(b)
+        emit(b, r4 + " = icmp sgt i64 " + n2 + ", 0")
+        give r4
+    when t == "any":
+        n3 = callv(b, "i64", "sagion_any_truthy", "ptr " + v)
+        r5 = fresh(b)
+        emit(b, r5 + " = icmp ne i64 " + n3 + ", 0")
+        give r5
+    when t == "dict":
+        n4 = callv(b, "i64", "sagion_dict_len", "ptr " + v)
+        r6 = fresh(b)
+        emit(b, r6 + " = icmp sgt i64 " + n4 + ", 0")
+        give r6
+    when t == "alist":
+        n5 = callv(b, "i64", "sagion_alist_len", "ptr " + v)
+        r7 = fresh(b)
+        emit(b, r7 + " = icmp sgt i64 " + n5 + ", 0")
+        give r7
+    give "0"
+
+# ---------- codegen: expressions ----------
+# A value is {"v": ir-text, "t": cat}.
+
+make fmt_raw_float(raw):
+    when raw[len(raw) - 1] == ".":
+        give raw + "0"
+    give raw
+
+make expr(b, G, e, env):
+    k = e["k"]
+    when k == "num":
+        when is_float_raw(e["raw"]):
+            give {"v": fmt_raw_float(e["raw"]), "t": "float"}
+        give {"v": e["raw"], "t": "int"}
+    when k == "bool":
+        when e["val"]:
+            give {"v": "1", "t": "bool"}
+        give {"v": "0", "t": "bool"}
+    when k == "none":
+        give {"v": "0", "t": "none"}
+    when k == "str":
+        give {"v": string_value(b, G, e, env), "t": "text"}
+    when k == "name":
+        nm = e["name"]
+        when b["unit"] == "" and not has_key(b["allocas"], nm) and has_key(G["main_globals"], nm):
+            gt = G["main_globals"][nm]
+            gv = fresh(b)
+            emit(b, gv + " = load " + llt(gt) + ", ptr @sagion_g_" + nm)
+            incref(b, gv, gt)
+            give {"v": gv, "t": gt}
+        when b["unit"] != "" and not has_key(b["allocas"], nm) and has_key(G["units"][b["unit"]]["vars"], nm):
+            kp = str_lit(b, G, nm)
+            key = callv(b, "ptr", "sagion_val_text", "ptr " + kp)
+            r = callv(b, "ptr", "sagion_dict_get", "ptr " + b["ns"] + ", ptr " + key + ", i64 " + text(e["line"]))
+            callvoid(b, "sagion_val_decref", "ptr " + key)
+            give {"v": r, "t": "any"}
+        when not has_key(b["allocas"], nm):
+            fu2 = G["units"][b["unit"]]["fuses"]
+            when has_key(fu2, nm) and fu2[nm] != none and has_key(G["units"], fu2[nm]):
+                gv2 = fresh(b)
+                emit(b, gv2 + " = load ptr, ptr @sagion_ns_" + fu2[nm])
+                incref(b, gv2, "dict")
+                give {"v": gv2, "t": "dict"}
+        when not has_key(env, nm) and has_key(G["funcs"], nm):
+            unsupported_at(e["line"], "function values")
+        when not has_key(env, nm):
+            fail_at(e["line"], "E201", "'" + nm + "' isn't made yet. Make it before you use it.")
+        t = env[nm]
+        lv = fresh(b)
+        emit(b, lv + " = load " + llt(t) + ", ptr %" + nm)
+        incref(b, lv, t)
+        give {"v": lv, "t": t}
+    when k == "list":
+        lt = cat(G, e, env)
+        when lt == "list":
+            lst = callv(b, "ptr", "sagion_list_new", "")
+            loop it in e["items"]:
+                iv = expr(b, G, it, env)
+                fv = convert(b, G, iv["v"], iv["t"], "float", e["line"])
+                lst = callv(b, "ptr", "sagion_list_push", "ptr " + lst + ", double " + fv)
+                release(b, iv["v"], iv["t"])
+            give {"v": lst, "t": "list"}
+        al = callv(b, "ptr", "sagion_alist_new", "")
+        loop it2 in e["items"]:
+            iv2 = expr(b, G, it2, env)
+            bv = convert(b, G, iv2["v"], iv2["t"], "any", e["line"])
+            callvoid(b, "sagion_alist_push", "ptr " + al + ", ptr " + bv)
+            when iv2["t"] == "list" or iv2["t"] == "alist" or iv2["t"] == "dict" or iv2["t"] == "obj":
+                release(b, iv2["v"], iv2["t"])
+        give {"v": al, "t": "alist"}
+    when k == "dict":
+        d = callv(b, "ptr", "sagion_dict_new", "")
+        loop pr in e["pairs"]:
+            kv = expr(b, G, pr[0], env)
+            kb = convert(b, G, kv["v"], kv["t"], "any", e["line"])
+            key = callv(b, "ptr", "sagion_key_from_val", "ptr " + kb + ", i64 " + text(e["line"]))
+            vv = expr(b, G, pr[1], env)
+            vb = convert(b, G, vv["v"], vv["t"], "any", e["line"])
+            callvoid(b, "sagion_dict_set", "ptr " + d + ", ptr " + key + ", ptr " + vb)
+            when kv["t"] == "list" or kv["t"] == "alist" or kv["t"] == "dict" or kv["t"] == "obj":
+                release(b, kv["v"], kv["t"])
+            when vv["t"] == "list" or vv["t"] == "alist" or vv["t"] == "dict" or vv["t"] == "obj":
+                release(b, vv["v"], vv["t"])
+        give {"v": d, "t": "dict"}
+    when k == "index":
+        give expr_index(b, G, e, env)
+    when k == "attr":
+        ov = expr(b, G, e["obj"], env)
+        when ov["t"] == "obj":
+            r = callv(b, "ptr", "sagion_obj_field", "ptr " + ov["v"] + ", ptr " + str_ptr(b, G, e["attr"]) + ", i64 " + text(e["line"]))
+            release(b, ov["v"], ov["t"])
+            give {"v": r, "t": "any"}
+        dv = ov["v"]
+        when ov["t"] != "dict":
+            dv = callv(b, "ptr", "sagion_unbox_dict", "ptr " + ov["v"] + ", i64 " + text(e["line"]))
+        kp = str_lit(b, G, e["attr"])
+        key2 = callv(b, "ptr", "sagion_val_text", "ptr " + kp)
+        r = callv(b, "ptr", "sagion_dict_get", "ptr " + dv + ", ptr " + key2 + ", i64 " + text(e["line"]))
+        release(b, ov["v"], ov["t"])
+        callvoid(b, "sagion_val_decref", "ptr " + key2)
+        give {"v": r, "t": "any"}
+    when k == "un":
+        v = expr(b, G, e["v"], env)
+        when e["op"] == "not":
+            tv = truthy(b, G, v["v"], v["t"])
+            r2 = fresh(b)
+            emit(b, r2 + " = xor i1 " + tv + ", 1")
+            give {"v": r2, "t": "bool"}
+        when v["t"] == "int":
+            r3 = fresh(b)
+            emit(b, r3 + " = sub i64 0, " + v["v"])
+            give {"v": r3, "t": "int"}
+        r4 = fresh(b)
+        emit(b, r4 + " = fneg double " + v["v"])
+        give {"v": r4, "t": "float"}
+    when k == "bin":
+        give binop(b, G, e, env)
+    when k == "ask":
+        pp = str_ptr(b, G, e["prompt"])
+        give {"v": callv(b, "ptr", "sagion_ask", "ptr " + pp + ", i64 " + text(e["line"])), "t": "text"}
+    when k == "fetch":
+        give {"v": callv(b, "ptr", "sagion_fetch_removed", "i64 " + text(e["line"])), "t": "any"}
+    when k == "call":
+        give call_expr(b, G, e, env)
+    unsupported_at(e["line"], "expressions of kind '" + k + "'")
+
+make expr_index(b, G, e, env):
+    ov = expr(b, G, e["obj"], env)
+    ot = ov["t"]
+    ln = text(e["line"])
+    when ot == "dict":
+        kv = expr(b, G, e["idx"], env)
+        kb = convert(b, G, kv["v"], kv["t"], "any", e["line"])
+        key = callv(b, "ptr", "sagion_key_from_val", "ptr " + kb + ", i64 " + ln)
+        r = callv(b, "ptr", "sagion_dict_get", "ptr " + ov["v"] + ", ptr " + key + ", i64 " + ln)
+        release(b, ov["v"], ot)
+        release(b, kv["v"], kv["t"])
+        callvoid(b, "sagion_val_decref", "ptr " + key)
+        give {"v": r, "t": "any"}
+    when ot == "any":
+        iv = expr(b, G, e["idx"], env)
+        ib = convert(b, G, iv["v"], iv["t"], "any", e["line"])
+        r2 = callv(b, "ptr", "sagion_any_index", "ptr " + ov["v"] + ", ptr " + ib + ", i64 " + ln)
+        release(b, ov["v"], ot)
+        release(b, iv["v"], iv["t"])
+        give {"v": r2, "t": "any"}
+    when ot == "alist":
+        iv2 = expr(b, G, e["idx"], env)
+        ii = convert(b, G, iv2["v"], iv2["t"], "int", e["line"])
+        r3 = callv(b, "ptr", "sagion_alist_get", "ptr " + ov["v"] + ", i64 " + ii + ", i64 " + ln)
+        release(b, ov["v"], ot)
+        release(b, iv2["v"], iv2["t"])
+        give {"v": r3, "t": "any"}
+    iv3 = expr(b, G, e["idx"], env)
+    ii3 = convert(b, G, iv3["v"], iv3["t"], "int", 0)
+    when ot == "list":
+        r4 = callv(b, "double", "sagion_list_get", "ptr " + ov["v"] + ", i64 " + ii3 + ", i64 " + ln)
+        release(b, ov["v"], ot)
+        release(b, iv3["v"], iv3["t"])
+        give {"v": r4, "t": "float"}
+    r5 = callv(b, "ptr", "sagion_str_at", "ptr " + ov["v"] + ", i64 " + ii3 + ", i64 " + ln)
+    release(b, ov["v"], ot)
+    release(b, iv3["v"], iv3["t"])
+    give {"v": r5, "t": "text"}
+
+make string_value(b, G, e, env):
+    raw = text(e["val"])
+    when not contains(raw, "{{") and not contains(raw, "}}}}"):
+        give str_lit(b, G, raw)
+    parts = []
+    cur = ""
+    i = 0
+    repeat when i < len(raw):
+        when sub(raw, i, i + 2) == "{{{{":
+            cur = cur + "{{"
+            i = i + 2
+        else when sub(raw, i, i + 2) == "}}}}":
+            cur = cur + "}"
+            i = i + 2
+        else when raw[i] == "{{":
+            depth = 0
+            j = i
+            in_str = false
+            repeat when j < len(raw):
+                c = raw[j]
+                when in_str:
+                    when c == "\"":
+                        in_str = false
+                else when c == "\"":
+                    in_str = true
+                else when c == "{{":
+                    depth = depth + 1
+                else when c == "}":
+                    depth = depth - 1
+                    when depth == 0:
+                        stop
+                j = j + 1
+            when j >= len(raw):
+                cur = cur + raw[i]
+                i = i + 1
+                skip
+            when len(cur) > 0:
+                push(parts, ["lit", cur])
+                cur = ""
+            push(parts, ["path", trim(sub(raw, i + 1, j))])
+            i = j + 1
+        else:
+            cur = cur + raw[i]
+            i = i + 1
+    when len(cur) > 0:
+        push(parts, ["lit", cur])
+    values = []
+    result = ""
+    loop pr in parts:
+        when pr[0] == "lit":
+            v = str_lit(b, G, pr[1])
+        else:
+            v = path_value(b, G, pr[1], e, env)
+        push(values, v)
+        when len(values) == 1:
+            result = v
+        else:
+            result = callv(b, "ptr", "sagion_str_concat", "ptr " + result + ", ptr " + v)
+    when len(values) > 1:
+        loop v2 in values:
+            callvoid(b, "sagion_str_decref", "ptr " + v2)
+    when len(values) == 0:
+        give str_lit(b, G, "")
+    give result
+
+make sub(s, a, b2):
+    when a >= len(s):
+        give ""
+    when b2 > len(s):
+        b2 = len(s)
+    out = ""
+    i = a
+    repeat when i < b2:
+        out = out + s[i]
+        i = i + 1
+    give out
+
+make path_value(b, G, path, e, env):
+    i = 0
+    n = len(path)
+    nm = ""
+    repeat when i < n and (frontlib.is_alnum(path[i]) or path[i] == "_"):
+        nm = nm + path[i]
+        i = i + 1
+    node = {"k": "name", "line": e["line"], "name": nm}
+    repeat when i < n:
+        when path[i] == ".":
+            i = i + 1
+            nm2 = ""
+            repeat when i < n and (frontlib.is_alnum(path[i]) or path[i] == "_"):
+                nm2 = nm2 + path[i]
+                i = i + 1
+            node = {"k": "attr", "line": e["line"], "obj": node, "attr": nm2}
+        else when path[i] == "[":
+            j = i + 1
+            repeat when j < n and path[j] != "]":
+                j = j + 1
+            inner = trim(sub(path, i + 1, j))
+            i = j + 1
+            isn = true
+            k2 = 0
+            when len(inner) > 0 and inner[0] == "-":
+                k2 = 1
+            repeat when k2 < len(inner):
+                when not frontlib.is_digit(inner[k2]):
+                    isn = false
+                k2 = k2 + 1
+            when isn and len(inner) > 0:
+                idx = {"k": "num", "line": e["line"], "val": num(inner), "raw": inner}
+            else:
+                idx = {"k": "name", "line": e["line"], "name": inner}
+            node = {"k": "index", "line": e["line"], "obj": node, "idx": idx}
+        else:
+            i = i + 1
+    v = expr(b, G, node, env)
+    r = to_text(b, G, v["v"], v["t"])
+    when v["t"] != "text":
+        release(b, v["v"], v["t"])
+    give r
+
+# ---------- codegen: binary ops ----------
+
+make zero_check_int(b, y, line):
+    isz = fresh(b)
+    emit(b, isz + " = icmp eq i64 " + y + ", 0")
+    err = new_block(b, "div0")
+    ok = new_block(b, "divok")
+    cbr(b, isz, err, ok)
+    to_block(b, err)
+    callvoid(b, "sagion_err_div0", "i64 " + text(line))
+    emit(b, "unreachable")
+    b["term"] = true
+    to_block(b, ok)
+    give none
+
+make zero_check_float(b, y, line):
+    isz = fresh(b)
+    emit(b, isz + " = fcmp oeq double " + y + ", 0.0")
+    err = new_block(b, "div0f")
+    ok = new_block(b, "divokf")
+    cbr(b, isz, err, ok)
+    to_block(b, err)
+    callvoid(b, "sagion_err_div0", "i64 " + text(line))
+    emit(b, "unreachable")
+    b["term"] = true
+    to_block(b, ok)
+    give none
+
+make cmp_code(op):
+    when op == "==":
+        give 0
+    when op == "!=":
+        give 1
+    when op == "<":
+        give 2
+    when op == "<=":
+        give 3
+    when op == ">":
+        give 4
+    give 5
+
+make any_fn(op):
+    when op == "+":
+        give "sagion_any_add"
+    when op == "-":
+        give "sagion_any_sub"
+    when op == "*":
+        give "sagion_any_mul"
+    when op == "/":
+        give "sagion_any_div"
+    give "sagion_any_mod"
+
+make binop(b, G, e, env):
+    op = e["op"]
+    ln = text(e["line"])
+    lt0 = cat(G, e["l"], env)
+    rt0 = cat(G, e["r"], env)
+    when op != "and" and op != "or" and (lt0 == "any" or rt0 == "any"):
+        lv = expr(b, G, e["l"], env)
+        rv = expr(b, G, e["r"], env)
+        when has(["==", "!=", "<", "<=", ">", ">="], op):
+            lb2 = convert(b, G, lv["v"], lv["t"], "any", e["line"])
+            rb2 = convert(b, G, rv["v"], rv["t"], "any", e["line"])
+            cr = callv(b, "i64", "sagion_any_cmp", "ptr " + lb2 + ", ptr " + rb2 + ", i64 " + text(cmp_code(op)) + ", i64 " + ln)
+            when lv["t"] != "any":
+                callvoid(b, "sagion_val_decref", "ptr " + lb2)
+            when rv["t"] != "any":
+                callvoid(b, "sagion_val_decref", "ptr " + rb2)
+            release(b, lv["v"], lv["t"])
+            release(b, rv["v"], rv["t"])
+            r = fresh(b)
+            emit(b, r + " = icmp ne i64 " + cr + ", 0")
+            give {"v": r, "t": "bool"}
+        lb3 = convert(b, G, lv["v"], lv["t"], "any", e["line"])
+        rb3 = convert(b, G, rv["v"], rv["t"], "any", e["line"])
+        r2 = callv(b, "ptr", any_fn(op), "ptr " + lb3 + ", ptr " + rb3 + ", i64 " + ln)
+        when lv["t"] != "any":
+            callvoid(b, "sagion_val_decref", "ptr " + lb3)
+        when rv["t"] != "any":
+            callvoid(b, "sagion_val_decref", "ptr " + rb3)
+        release(b, lv["v"], lv["t"])
+        release(b, rv["v"], rv["t"])
+        give {"v": r2, "t": "any"}
+    when op == "and" or op == "or":
+        lv2 = expr(b, G, e["l"], env)
+        lb = truthy(b, G, lv2["v"], lv2["t"])
+        release(b, lv2["v"], lv2["t"])
+        lhs_block = b["cur"]
+        rhs_bb = new_block(b, "bool_rhs")
+        end_bb = new_block(b, "bool_end")
+        when op == "and":
+            cbr(b, lb, rhs_bb, end_bb)
+        else:
+            cbr(b, lb, end_bb, rhs_bb)
+        to_block(b, rhs_bb)
+        rv2 = expr(b, G, e["r"], env)
+        rb = truthy(b, G, rv2["v"], rv2["t"])
+        release(b, rv2["v"], rv2["t"])
+        br(b, end_bb)
+        rhs_end = b["cur"]
+        to_block(b, end_bb)
+        phi = fresh(b)
+        inc = "0"
+        when op == "or":
+            inc = "1"
+        emit(b, phi + " = phi i1 [ " + inc + ", %" + lhs_block + " ], [ " + rb + ", %" + rhs_end + " ]")
+        give {"v": phi, "t": "bool"}
+    lv3 = expr(b, G, e["l"], env)
+    rv3 = expr(b, G, e["r"], env)
+    give binop_values(b, G, e, lv3, rv3, true)
+
+# binop over already-computed values; borrowed=true means lv3 is an
+# expression result (both sides released per sagionc's binop rules);
+# op-assign passes borrowed=false (lv3 is the borrowed slot value).
+make binop_values(b, G, e, lv3, rv3, borrowed):
+    op = e["op"]
+    lt = lv3["t"]
+    rt = rv3["t"]
+    ln = text(e["line"])
+    when lt == "any" or rt == "any":
+        ab = convert(b, G, lv3["v"], lt, "any", e["line"])
+        bb = convert(b, G, rv3["v"], rt, "any", e["line"])
+        ar = callv(b, "ptr", any_fn(op), "ptr " + ab + ", ptr " + bb + ", i64 " + ln)
+        give {"v": ar, "t": "any"}
+    when op == "+" and lt == "list" and rt == "list":
+        r = callv(b, "ptr", "sagion_list_concat", "ptr " + lv3["v"] + ", ptr " + rv3["v"])
+        when borrowed:
+            release(b, lv3["v"], lt)
+        release(b, rv3["v"], rt)
+        give {"v": r, "t": "list"}
+    when op == "+" and (lt == "alist" or rt == "alist"):
+        lb = convert(b, G, lv3["v"], lt, "any", e["line"])
+        rb = convert(b, G, rv3["v"], rt, "any", e["line"])
+        r2 = callv(b, "ptr", "sagion_any_add", "ptr " + lb + ", ptr " + rb + ", i64 " + ln)
+        u = callv(b, "ptr", "sagion_unbox_alist", "ptr " + r2 + ", i64 " + ln)
+        callvoid(b, "sagion_val_decref", "ptr " + r2)
+        when lt != "any":
+            callvoid(b, "sagion_val_decref", "ptr " + lb)
+        when rt != "any":
+            callvoid(b, "sagion_val_decref", "ptr " + rb)
+        when borrowed:
+            release(b, lv3["v"], lt)
+        release(b, rv3["v"], rt)
+        give {"v": u, "t": "alist"}
+    when op == "+" and (lt == "text" or rt == "text"):
+        lt2 = to_text(b, G, lv3["v"], lt)
+        rt2 = to_text(b, G, rv3["v"], rt)
+        r3 = callv(b, "ptr", "sagion_str_concat", "ptr " + lt2 + ", ptr " + rt2)
+        when borrowed:
+            release(b, lv3["v"], lt)
+        release(b, rv3["v"], rt)
+        give {"v": r3, "t": "text"}
+    when has(["==", "!=", "<", "<=", ">", ">="], op):
+        r4 = compare(b, G, op, lv3, rv3, e)
+        release(b, lv3["v"], lt)
+        release(b, rv3["v"], rt)
+        give {"v": r4, "t": "bool"}
+    when op == "*" and lt == "text" and is_num_t(rt):
+        iv = convert(b, G, rv3["v"], rt, "int", e["line"])
+        r5 = callv(b, "ptr", "sagion_str_repeat", "ptr " + lv3["v"] + ", i64 " + iv)
+        release(b, lv3["v"], lt)
+        give {"v": r5, "t": "text"}
+    when op == "*" and rt == "text" and is_num_t(lt):
+        iv2 = convert(b, G, lv3["v"], lt, "int", e["line"])
+        r6 = callv(b, "ptr", "sagion_str_repeat", "ptr " + rv3["v"] + ", i64 " + iv2)
+        release(b, rv3["v"], rt)
+        give {"v": r6, "t": "text"}
+    when op == "*" and lt == "list" and is_num_t(rt):
+        iv3 = convert(b, G, rv3["v"], rt, "int", e["line"])
+        r7 = callv(b, "ptr", "sagion_list_repeat", "ptr " + lv3["v"] + ", i64 " + iv3)
+        release(b, lv3["v"], lt)
+        give {"v": r7, "t": "list"}
+    when op == "*" and rt == "list" and is_num_t(lt):
+        iv4 = convert(b, G, lv3["v"], lt, "int", e["line"])
+        r8 = callv(b, "ptr", "sagion_list_repeat", "ptr " + rv3["v"] + ", i64 " + iv4)
+        release(b, rv3["v"], rt)
+        give {"v": r8, "t": "list"}
+    when lt == "float" or rt == "float" or op == "/":
+        x = convert(b, G, lv3["v"], lt, "float", 0)
+        y = convert(b, G, rv3["v"], rt, "float", 0)
+        when op == "/" or op == "%":
+            zero_check_float(b, y, e["line"])
+        when op == "+":
+            r9 = fresh(b)
+            emit(b, r9 + " = fadd double " + x + ", " + y)
+            give {"v": r9, "t": "float"}
+        when op == "-":
+            r10 = fresh(b)
+            emit(b, r10 + " = fsub double " + x + ", " + y)
+            give {"v": r10, "t": "float"}
+        when op == "*":
+            r11 = fresh(b)
+            emit(b, r11 + " = fmul double " + x + ", " + y)
+            give {"v": r11, "t": "float"}
+        when op == "/":
+            r12 = fresh(b)
+            emit(b, r12 + " = fdiv double " + x + ", " + y)
+            give {"v": r12, "t": "float"}
+        when op == "%":
+            when borrowed:
+                rm = callv(b, "double", "fmod", "double " + x + ", double " + y)
+                nz = fresh(b)
+                emit(b, nz + " = fcmp one double " + rm + ", 0.0")
+                df = fresh(b)
+                emit(b, df + " = fcmp olt double " + rm + ", 0.0")
+                yn = fresh(b)
+                emit(b, yn + " = fcmp olt double " + y + ", 0.0")
+                xr = fresh(b)
+                emit(b, xr + " = xor i1 " + df + ", " + yn)
+                adj = fresh(b)
+                emit(b, adj + " = and i1 " + nz + ", " + xr)
+                sm = fresh(b)
+                emit(b, sm + " = fadd double " + rm + ", " + y)
+                sel = fresh(b)
+                emit(b, sel + " = select i1 " + adj + ", double " + sm + ", double " + rm)
+                give {"v": sel, "t": "float"}
+            rm2 = callv(b, "double", "fmod", "double " + x + ", double " + y)
+            give {"v": rm2, "t": "float"}
+    when op == "/" or op == "%":
+        zero_check_int(b, rv3["v"], e["line"])
+    when op == "+":
+        r13 = fresh(b)
+        emit(b, r13 + " = add i64 " + lv3["v"] + ", " + rv3["v"])
+        give {"v": r13, "t": "int"}
+    when op == "-":
+        r14 = fresh(b)
+        emit(b, r14 + " = sub i64 " + lv3["v"] + ", " + rv3["v"])
+        give {"v": r14, "t": "int"}
+    when op == "*":
+        r15 = fresh(b)
+        emit(b, r15 + " = mul i64 " + lv3["v"] + ", " + rv3["v"])
+        give {"v": r15, "t": "int"}
+    when op == "%":
+        rm3 = fresh(b)
+        emit(b, rm3 + " = srem i64 " + lv3["v"] + ", " + rv3["v"])
+        nz2 = fresh(b)
+        emit(b, nz2 + " = icmp ne i64 " + rm3 + ", 0")
+        df2 = fresh(b)
+        emit(b, df2 + " = icmp slt i64 " + rm3 + ", 0")
+        yn2 = fresh(b)
+        emit(b, yn2 + " = icmp slt i64 " + rv3["v"] + ", 0")
+        xr2 = fresh(b)
+        emit(b, xr2 + " = xor i1 " + df2 + ", " + yn2)
+        adj2 = fresh(b)
+        emit(b, adj2 + " = and i1 " + nz2 + ", " + xr2)
+        sm2 = fresh(b)
+        emit(b, sm2 + " = add i64 " + rm3 + ", " + rv3["v"])
+        sel2 = fresh(b)
+        emit(b, sel2 + " = select i1 " + adj2 + ", i64 " + sm2 + ", i64 " + rm3)
+        give {"v": sel2, "t": "int"}
+    fail_at(e["line"], "E305", "can't use '" + op + "' on " + lt + " and " + rt)
+
+make compare(b, G, op, lv, rv, e):
+    lt = lv["t"]
+    rt = rv["t"]
+    ln = text(e["line"])
+    when lt == "none" or rt == "none":
+        when op != "==" and op != "!=":
+            fail_at(e["line"], "E305", "those values can't be combined with '" + op + "' - check the types on both sides")
+        when lt == "none" and rt == "none":
+            when op == "==":
+                give "1"
+            give "0"
+        ov = rv
+        ot = rt
+        when rt == "none":
+            ov = lv
+            ot = lt
+        when ot == "any":
+            lb = convert(b, G, lv["v"], lt, "any", e["line"])
+            rb = convert(b, G, rv["v"], rt, "any", e["line"])
+            cr = callv(b, "i64", "sagion_any_cmp", "ptr " + lb + ", ptr " + rb + ", i64 0, i64 " + ln)
+            eq = fresh(b)
+            emit(b, eq + " = icmp ne i64 " + cr + ", 0")
+            when op == "!=":
+                r8 = fresh(b)
+                emit(b, r8 + " = xor i1 " + eq + ", 1")
+                give r8
+            give eq
+        when has(["text", "list", "alist", "dict", "obj"], ot):
+            r9 = fresh(b)
+            pred9 = "eq"
+            when op == "!=":
+                pred9 = "ne"
+            emit(b, r9 + " = icmp " + pred9 + " ptr " + ov["v"] + ", null")
+            give r9
+        when op == "==":
+            give "0"
+        give "1"
+    when lt == "text" and rt == "text":
+        when op == "==" or op == "!=":
+            eq = callv(b, "i64", "sagion_str_eq", "ptr " + lv["v"] + ", ptr " + rv["v"])
+            r = fresh(b)
+            emit(b, r + " = icmp eq i64 " + eq + ", 1")
+            when op == "!=":
+                r2 = fresh(b)
+                emit(b, r2 + " = xor i1 " + r + ", 1")
+                give r2
+            give r
+        c = callv(b, "i64", "sagion_str_cmp", "ptr " + lv["v"] + ", ptr " + rv["v"])
+        pred = "slt"
+        when op == "<=":
+            pred = "sle"
+        when op == ">":
+            pred = "sgt"
+        when op == ">=":
+            pred = "sge"
+        r3 = fresh(b)
+        emit(b, r3 + " = icmp " + pred + " i64 " + c + ", 0")
+        give r3
+    when lt == "bool" and rt == "bool":
+        when op == "==":
+            r4 = fresh(b)
+            emit(b, r4 + " = icmp eq i1 " + lv["v"] + ", " + rv["v"])
+            give r4
+        when op == "!=":
+            r5 = fresh(b)
+            emit(b, r5 + " = icmp ne i1 " + lv["v"] + ", " + rv["v"])
+            give r5
+        fail_at(e["line"], "E305", "can't use '" + op + "' on bool and bool")
+    when lt == "obj" or rt == "obj":
+        when op != "==" and op != "!=":
+            fail_at(e["line"], "E305", "those values can't be combined with '" + op + "' - check the types on both sides")
+        when lt == "obj" and rt == "obj":
+            r10 = fresh(b)
+            pred10 = "eq"
+            when op == "!=":
+                pred10 = "ne"
+            emit(b, r10 + " = icmp " + pred10 + " ptr " + lv["v"] + ", " + rv["v"])
+            give r10
+        when op == "==":
+            give "0"
+        give "1"
+    when lt == "list" or lt == "alist" or lt == "dict" or rt == "list" or rt == "alist" or rt == "dict":
+        when op == "==" or op == "!=":
+            lb = convert(b, G, lv["v"], lt, "any", e["line"])
+            rb = convert(b, G, rv["v"], rt, "any", e["line"])
+            cr = callv(b, "i64", "sagion_any_cmp", "ptr " + lb + ", ptr " + rb + ", i64 0, i64 " + ln)
+            eq2 = fresh(b)
+            emit(b, eq2 + " = icmp ne i64 " + cr + ", 0")
+            when op == "!=":
+                r6 = fresh(b)
+                emit(b, r6 + " = xor i1 " + eq2 + ", 1")
+                give r6
+            give eq2
+        unsupported_at(e["line"], "ordering on lists or dictionaries")
+    when lt == "float" or rt == "float":
+        x = convert(b, G, lv["v"], lt, "float", 0)
+        y = convert(b, G, rv["v"], rt, "float", 0)
+        fp = "oeq"
+        when op == "!=":
+            fp = "one"
+        when op == "<":
+            fp = "olt"
+        when op == "<=":
+            fp = "ole"
+        when op == ">":
+            fp = "ogt"
+        when op == ">=":
+            fp = "oge"
+        r7 = fresh(b)
+        emit(b, r7 + " = fcmp " + fp + " double " + x + ", " + y)
+        give r7
+    ip = "eq"
+    when op == "!=":
+        ip = "ne"
+    when op == "<":
+        ip = "slt"
+    when op == "<=":
+        ip = "sle"
+    when op == ">":
+        ip = "sgt"
+    when op == ">=":
+        ip = "sge"
+    r8 = fresh(b)
+    emit(b, r8 + " = icmp " + ip + " i64 " + lv["v"] + ", " + rv["v"])
+    give r8
+
+# ---------- codegen: calls ----------
+
+make args_array(b, G, e, args):
+    b["margc"] = b["margc"] + 1
+    an = "%margs." + text(b["margc"])
+    n = len(args)
+    sz = n
+    when sz < 1:
+        sz = 1
+    push(b["allocs"], "  " + an + " = alloca [" + text(sz) + " x ptr]")
+    boxes = []
+    i = 0
+    loop av in args:
+        bv = convert(b, G, av["v"], av["t"], "any", e["line"])
+        push(boxes, bv)
+        gp = fresh(b)
+        emit(b, gp + " = getelementptr [" + text(sz) + " x ptr], ptr " + an + ", i64 0, i64 " + text(i))
+        emit(b, "store ptr " + bv + ", ptr " + gp)
+        i = i + 1
+    ap = fresh(b)
+    emit(b, ap + " = getelementptr [" + text(sz) + " x ptr], ptr " + an + ", i64 0, i64 0")
+    give {"ptr": ap, "boxes": boxes}
+
+make method_call_with(b, G, e, env, ov, args):
+    aa = args_array(b, G, e, args)
+    selfbox = ov["v"]
+    when ov["t"] == "obj":
+        callvoid(b, "sagion_obj_inc", "ptr " + ov["v"])
+        selfbox = callv(b, "ptr", "sagion_val_obj", "ptr " + ov["v"])
+    r = callv(b, "ptr", "sagion_method_call", "ptr " + selfbox + ", ptr " + str_ptr(b, G, e["fn"]["attr"]) + ", ptr " + aa["ptr"] + ", i64 " + text(len(args)) + ", i64 " + text(e["line"]))
+    when ov["t"] == "obj":
+        callvoid(b, "sagion_val_decref", "ptr " + selfbox)
+    loop bv in aa["boxes"]:
+        callvoid(b, "sagion_val_decref", "ptr " + bv)
+    loop av in args:
+        release(b, av["v"], av["t"])
+    release(b, ov["v"], ov["t"])
+    ret = "any"
+    when ov["t"] == "obj" and has_key(G["method_ret"], e["fn"]["attr"]):
+        ret = G["method_ret"][e["fn"]["attr"]]
+    when ret == "any":
+        give {"v": r, "t": "any"}
+    v = convert(b, G, r, "any", ret, e["line"])
+    callvoid(b, "sagion_val_decref", "ptr " + r)
+    give {"v": v, "t": ret}
+
+make construct_call(b, G, e, env, args):
+    kname = e["fn"]["name"]
+    kkey = resolve_kind(G, G["cur"], kname, e["line"])
+    kid = 0
+    ki = 0
+    loop kn in G["kind_order"]:
+        ki = ki + 1
+        when kn == kkey:
+            kid = ki
+    obj = callv(b, "ptr", "sagion_obj_new", "i64 " + text(kid) + ", i64 " + text(e["line"]))
+    kd = G["kinds"][kkey]
+    when has_key(kd["methods"], "start"):
+        aa = args_array(b, G, e, args)
+        callvoid(b, "sagion_obj_inc", "ptr " + obj)
+        selfbox = callv(b, "ptr", "sagion_val_obj", "ptr " + obj)
+        r = callv(b, "ptr", "sagion_method_call", "ptr " + selfbox + ", ptr " + str_ptr(b, G, "start") + ", ptr " + aa["ptr"] + ", i64 " + text(len(args)) + ", i64 " + text(e["line"]))
+        callvoid(b, "sagion_val_decref", "ptr " + r)
+        callvoid(b, "sagion_val_decref", "ptr " + selfbox)
+        loop bv in aa["boxes"]:
+            callvoid(b, "sagion_val_decref", "ptr " + bv)
+    loop av in args:
+        release(b, av["v"], av["t"])
+    give {"v": obj, "t": "obj"}
+
+make power_call(b, G, e, env):
+    pmod = G["powers"][e["fn"]["obj"]["name"]]
+    pattr = e["fn"]["attr"]
+    ln = text(e["line"])
+    pargs = []
+    loop a in e["args"]:
+        push(pargs, expr(b, G, a, env))
+    out = {"v": "0", "t": "none"}
+    when pmod == "file" and pattr == "read":
+        pp = convert(b, G, pargs[0]["v"], pargs[0]["t"], "text", e["line"])
+        out = {"v": callv(b, "ptr", "sagion_file_read", "ptr " + pp + ", i64 " + ln), "t": "text"}
+    when pmod == "file" and pattr == "write":
+        pp2 = convert(b, G, pargs[0]["v"], pargs[0]["t"], "text", e["line"])
+        tt2 = convert(b, G, pargs[1]["v"], pargs[1]["t"], "text", e["line"])
+        callvoid(b, "sagion_file_write", "ptr " + pp2 + ", ptr " + tt2 + ", i64 " + ln)
+    when pmod == "web" and pattr == "fetch":
+        uu = convert(b, G, pargs[0]["v"], pargs[0]["t"], "text", e["line"])
+        out = {"v": callv(b, "ptr", "sagion_web_fetch", "ptr " + uu + ", i64 " + ln), "t": "any"}
+    when pmod == "sys" and pattr == "args":
+        out = {"v": callv(b, "ptr", "sagion_sys_args", ""), "t": "alist"}
+    when pmod == "sys" and pattr == "env":
+        nn3 = convert(b, G, pargs[0]["v"], pargs[0]["t"], "text", e["line"])
+        out = {"v": callv(b, "ptr", "sagion_sys_env", "ptr " + nn3), "t": "any"}
+    when pmod == "sys" and pattr == "error":
+        tt3 = ""
+        when pargs[0]["t"] == "none":
+            tt3 = str_ptr(b, G, "none")
+        else:
+            tt3 = convert(b, G, pargs[0]["v"], pargs[0]["t"], "text", e["line"])
+        callvoid(b, "sagion_sys_error", "ptr " + tt3)
+    when pmod == "sys" and pattr == "exit":
+        when pargs[0]["t"] == "any":
+            callvoid(b, "sagion_sys_exit_any", "ptr " + pargs[0]["v"] + ", i64 " + ln)
+        else when is_num_t(pargs[0]["t"]) or pargs[0]["t"] == "bool":
+            cc3 = convert(b, G, pargs[0]["v"], pargs[0]["t"], "int", e["line"])
+            callvoid(b, "sagion_sys_exit", "i64 " + cc3)
+        else:
+            fail_at(e["line"], "E304", "sys.exit needs a num code")
+    loop av in pargs:
+        release(b, av["v"], av["t"])
+    give out
+
+make module_call(b, G, e, env, tgt):
+    sig = G["units"][tgt]["funcs"][e["fn"]["attr"]]
+    owned = false
+    ns = ""
+    when has_key(b["allocas"], e["fn"]["obj"]["name"]):
+        nv = expr(b, G, e["fn"]["obj"], env)
+        ns = nv["v"]
+        owned = true
+    else:
+        ns = fresh(b)
+        emit(b, ns + " = load ptr, ptr @sagion_ns_" + tgt)
+    margs = []
+    loop a in e["args"]:
+        push(margs, expr(b, G, a, env))
+    parts = ["ptr " + ns]
+    i = 0
+    loop av in margs:
+        pt = sig["params"][i][1]
+        cv = convert(b, G, av["v"], av["t"], pt, e["line"])
+        push(parts, llt(pt) + " " + cv)
+        i = i + 1
+    r = callv(b, llt(sig["ret"]), "sagion_mf." + tgt + "." + e["fn"]["attr"], join(", ", parts))
+    loop av2 in margs:
+        release(b, av2["v"], av2["t"])
+    when owned:
+        callvoid(b, "sagion_dict_decref", "ptr " + ns)
+    give {"v": r, "t": sig["ret"]}
+
+make call_expr(b, G, e, env):
+    fn = e["fn"]
+    when fn["k"] == "attr":
+        when fn["obj"]["k"] == "name" and has_key(G["powers"], fn["obj"]["name"]):
+            give power_call(b, G, e, env)
+        when fn["obj"]["k"] == "name":
+            tgt3 = none
+            fu3 = G["units"][b["unit"]]["fuses"]
+            when has_key(fu3, fn["obj"]["name"]):
+                tgt3 = fu3[fn["obj"]["name"]]
+            when tgt3 != none and has_key(G["units"], tgt3) and has_key(G["units"][tgt3]["funcs"], fn["attr"]):
+                give module_call(b, G, e, env, tgt3)
+            when has_key(fu3, fn["obj"]["name"]) and tgt3 == none:
+                give {"v": callv(b, "ptr", "sagion_val_none", ""), "t": "any"}
+        ov = expr(b, G, fn["obj"], env)
+        when ov["t"] == "obj" or ov["t"] == "any":
+            margs = []
+            loop a in e["args"]:
+                push(margs, expr(b, G, a, env))
+            give method_call_with(b, G, e, env, ov, margs)
+        when ov["t"] == "dict":
+            unsupported_at(e["line"], "calling a value held in data (function values)")
+        unsupported_at(e["line"], "method calls on that kind of value")
+    when fn["k"] != "name":
+        unsupported_at(e["line"], "calling a computed value")
+    nm = fn["name"]
+    args = []
+    loop a in e["args"]:
+        push(args, expr(b, G, a, env))
+    result = call_args(b, G, e, nm, args, env)
+    loop av in args:
+        release(b, av["v"], av["t"])
+    give result
+
+make call_args(b, G, e, nm, args, env):
+    ln = text(e["line"])
+    when has_kind(G, G["cur"], nm):
+        give construct_call(b, G, e, env, args)
+    when has_key(G["funcs"], nm):
+        sig = G["funcs"][nm]
+        parts = []
+        i = 0
+        loop av in args:
+            pt = sig["params"][i][1]
+            cv = convert(b, G, av["v"], av["t"], pt, 0)
+            push(parts, llt(pt) + " " + cv)
+            i = i + 1
+        when b["unit"] != "":
+            when b["ns"] == "":
+                unsupported_at(e["line"], "calling a module function from inside a kind method")
+            r2 = callv(b, llt(sig["ret"]), "sagion_mf." + b["unit"] + "." + nm, join(", ", ["ptr " + b["ns"]] + parts))
+            give {"v": r2, "t": sig["ret"]}
+        r = callv(b, llt(sig["ret"]), "sagion_fn_" + nm, join(", ", parts))
+        give {"v": r, "t": sig["ret"]}
+    when nm == "len":
+        av0 = args[0]
+        when av0["t"] == "int" or av0["t"] == "float" or av0["t"] == "bool" or av0["t"] == "none":
+            fail_at(e["line"], "E304", "len() needs a text, list or dictionary")
+        when av0["t"] == "any":
+            give {"v": callv(b, "i64", "sagion_any_len", "ptr " + av0["v"] + ", i64 " + ln), "t": "int"}
+        when av0["t"] == "dict":
+            give {"v": callv(b, "i64", "sagion_dict_len", "ptr " + av0["v"]), "t": "int"}
+        when av0["t"] == "alist":
+            give {"v": callv(b, "i64", "sagion_alist_len", "ptr " + av0["v"]), "t": "int"}
+        when av0["t"] == "list":
+            give {"v": callv(b, "i64", "sagion_list_len", "ptr " + av0["v"]), "t": "int"}
+        give {"v": callv(b, "i64", "sagion_str_len", "ptr " + av0["v"]), "t": "int"}
+    when nm == "text":
+        tv = args[0]
+        when tv["t"] == "text":
+            callvoid(b, "sagion_str_incref", "ptr " + tv["v"])
+            give {"v": tv["v"], "t": "text"}
+        when tv["t"] == "any":
+            give {"v": callv(b, "ptr", "sagion_val_render", "ptr " + tv["v"]), "t": "text"}
+        when tv["t"] == "dict" or tv["t"] == "alist":
+            bv = box(b, G, tv["v"], tv["t"])
+            give {"v": callv(b, "ptr", "sagion_val_render", "ptr " + bv), "t": "text"}
+        give {"v": to_text(b, G, tv["v"], tv["t"]), "t": "text"}
+    when nm == "num":
+        nv = args[0]
+        when nv["t"] == "text" or nv["t"] == "any":
+            bx = convert(b, G, nv["v"], nv["t"], "any", e["line"])
+            r2 = callv(b, "ptr", "sagion_num_from_val", "ptr " + bx + ", i64 " + ln)
+            when nv["t"] == "text":
+                release(b, bx, "any")
+            give {"v": r2, "t": "any"}
+        give {"v": convert(b, G, nv["v"], nv["t"], "float", e["line"]), "t": "float"}
+    when nm == "upper" or nm == "lower":
+        uv = args[0]
+        cv2 = convert(b, G, uv["v"], uv["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_str_" + nm, "ptr " + cv2), "t": "text"}
+    when nm == "trim":
+        tv2 = args[0]
+        cv3 = convert(b, G, tv2["v"], tv2["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_str_trim", "ptr " + cv3), "t": "text"}
+    when nm == "replace":
+        s1 = convert(b, G, args[0]["v"], args[0]["t"], "text", e["line"])
+        s2 = convert(b, G, args[1]["v"], args[1]["t"], "text", e["line"])
+        s3 = convert(b, G, args[2]["v"], args[2]["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_str_replace", "ptr " + s1 + ", ptr " + s2 + ", ptr " + s3), "t": "text"}
+    when nm == "contains" or nm == "has":
+        hv = args[0]
+        nd = args[1]
+        when hv["t"] == "list":
+            fv = convert(b, G, nd["v"], nd["t"], "float", e["line"])
+            cr = callv(b, "i64", "sagion_list_contains", "ptr " + hv["v"] + ", double " + fv)
+            r3 = fresh(b)
+            emit(b, r3 + " = icmp ne i64 " + cr + ", 0")
+            give {"v": r3, "t": "bool"}
+        when hv["t"] == "dict":
+            kb = convert(b, G, nd["v"], nd["t"], "any", e["line"])
+            key = callv(b, "ptr", "sagion_key_from_val", "ptr " + kb + ", i64 " + text(e["line"]))
+            crd = callv(b, "i64", "sagion_dict_has", "ptr " + hv["v"] + ", ptr " + key)
+            emit(b, "call void @sagion_val_decref(ptr " + key + ")")
+            rd = fresh(b)
+            emit(b, rd + " = icmp ne i64 " + crd + ", 0")
+            give {"v": rd, "t": "bool"}
+        when hv["t"] == "any":
+            nb2 = convert(b, G, nd["v"], nd["t"], "any", e["line"])
+            cra = callv(b, "i64", "sagion_any_contains", "ptr " + hv["v"] + ", ptr " + nb2 + ", i64 " + text(e["line"]))
+            ra = fresh(b)
+            emit(b, ra + " = icmp ne i64 " + cra + ", 0")
+            give {"v": ra, "t": "bool"}
+        when hv["t"] == "alist":
+            nb = convert(b, G, nd["v"], nd["t"], "any", e["line"])
+            cr2 = callv(b, "i64", "sagion_alist_contains", "ptr " + hv["v"] + ", ptr " + nb)
+            r4 = fresh(b)
+            emit(b, r4 + " = icmp ne i64 " + cr2 + ", 0")
+            give {"v": r4, "t": "bool"}
+        t1 = convert(b, G, hv["v"], hv["t"], "text", e["line"])
+        t2 = convert(b, G, nd["v"], nd["t"], "text", e["line"])
+        cr3 = callv(b, "i64", "sagion_str_contains", "ptr " + t1 + ", ptr " + t2)
+        r5 = fresh(b)
+        emit(b, r5 + " = icmp ne i64 " + cr3 + ", 0")
+        give {"v": r5, "t": "bool"}
+    when nm == "starts_with" or nm == "starts":
+        t3 = convert(b, G, args[0]["v"], args[0]["t"], "text", e["line"])
+        t4 = convert(b, G, args[1]["v"], args[1]["t"], "text", e["line"])
+        cr4 = callv(b, "i64", "sagion_str_starts", "ptr " + t3 + ", ptr " + t4)
+        r6 = fresh(b)
+        emit(b, r6 + " = icmp ne i64 " + cr4 + ", 0")
+        give {"v": r6, "t": "bool"}
+    when nm == "split":
+        sep = convert(b, G, args[0]["v"], args[0]["t"], "text", e["line"])
+        when len(args) == 1:
+            give {"v": callv(b, "ptr", "sagion_str_split_ws", "ptr " + sep), "t": "alist"}
+        sv = convert(b, G, args[1]["v"], args[1]["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_str_split", "ptr " + sv + ", ptr " + sep), "t": "alist"}
+    when nm == "lines":
+        lv2 = convert(b, G, args[0]["v"], args[0]["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_str_lines", "ptr " + lv2), "t": "alist"}
+    when nm == "join":
+        sep2 = args[0]
+        lv3 = args[1]
+        al2 = lv3["v"]
+        when lv3["t"] != "alist":
+            al2 = convert(b, G, lv3["v"], lv3["t"], "alist", e["line"])
+        st2 = convert(b, G, sep2["v"], sep2["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_alist_join", "ptr " + al2 + ", ptr " + st2 + ", i64 " + ln), "t": "text"}
+    when nm == "range" or nm == "range_list":
+        iv5 = convert(b, G, args[0]["v"], args[0]["t"], "int", e["line"])
+        give {"v": callv(b, "ptr", "sagion_list_range", "i64 " + iv5), "t": "list"}
+    when nm == "sum":
+        sv2 = args[0]
+        when sv2["t"] == "alist" or sv2["t"] == "any":
+            al3 = convert(b, G, sv2["v"], sv2["t"], "alist", e["line"])
+            give {"v": callv(b, "double", "sagion_alist_sum", "ptr " + al3 + ", i64 " + ln), "t": "float"}
+        give {"v": callv(b, "double", "sagion_list_sum", "ptr " + sv2["v"]), "t": "float"}
+    when nm == "abs":
+        av2 = args[0]
+        when av2["t"] == "any":
+            give {"v": callv(b, "ptr", "sagion_any_abs", "ptr " + av2["v"] + ", i64 " + ln), "t": "any"}
+        when av2["t"] == "int":
+            ng = fresh(b)
+            emit(b, ng + " = icmp slt i64 " + av2["v"] + ", 0")
+            nv2 = fresh(b)
+            emit(b, nv2 + " = sub i64 0, " + av2["v"])
+            sel3 = fresh(b)
+            emit(b, sel3 + " = select i1 " + ng + ", i64 " + nv2 + ", i64 " + av2["v"])
+            give {"v": sel3, "t": "int"}
+        fv2 = convert(b, G, av2["v"], av2["t"], "float", e["line"])
+        give {"v": callv(b, "double", "fabs", "double " + fv2), "t": "float"}
+    when nm == "sqrt":
+        fv3 = convert(b, G, args[0]["v"], args[0]["t"], "float", e["line"])
+        give {"v": callv(b, "double", "sagion_sqrt_checked", "double " + fv3 + ", i64 " + ln), "t": "float"}
+    when nm == "floor" or nm == "ceil":
+        fv4 = convert(b, G, args[0]["v"], args[0]["t"], "float", e["line"])
+        give {"v": callv(b, "double", nm, "double " + fv4), "t": "float"}
+    when nm == "round":
+        fv5 = convert(b, G, args[0]["v"], args[0]["t"], "float", e["line"])
+        rr = callv(b, "double", "rint", "double " + fv5)
+        ri = fresh(b)
+        emit(b, ri + " = fptosi double " + rr + " to i64")
+        give {"v": ri, "t": "int"}
+    when nm == "min" or nm == "max":
+        best = convert(b, G, args[0]["v"], args[0]["t"], "float", e["line"])
+        i2 = 1
+        repeat when i2 < len(args):
+            cv4 = convert(b, G, args[i2]["v"], args[i2]["t"], "float", e["line"])
+            cp = fresh(b)
+            when nm == "min":
+                emit(b, cp + " = fcmp olt double " + cv4 + ", " + best)
+            else:
+                emit(b, cp + " = fcmp ogt double " + cv4 + ", " + best)
+            sel4 = fresh(b)
+            emit(b, sel4 + " = select i1 " + cp + ", double " + cv4 + ", double " + best)
+            best = sel4
+            i2 = i2 + 1
+        give {"v": best, "t": "float"}
+    when nm == "push":
+        when len(args) != 2:
+            fail_at(e["line"], "E304", "push() needs a list and a value")
+        pv = args[0]
+        ev = args[1]
+        when pv["t"] == "list" and is_num_t(ev["t"]):
+            fv9 = convert(b, G, ev["v"], ev["t"], "float", e["line"])
+            callvoid(b, "sagion_list_append", "ptr " + pv["v"] + ", double " + fv9)
+            give {"v": "0", "t": "none"}
+        when pv["t"] == "list" or pv["t"] == "alist" or pv["t"] == "any":
+            ev2 = convert(b, G, ev["v"], ev["t"], "any", e["line"])
+            when ev["t"] == "any":
+                callvoid(b, "sagion_val_incref", "ptr " + ev2)
+            when pv["t"] == "alist":
+                callvoid(b, "sagion_alist_push", "ptr " + pv["v"] + ", ptr " + ev2)
+            else when pv["t"] == "any":
+                callvoid(b, "sagion_any_push", "ptr " + pv["v"] + ", ptr " + ev2 + ", i64 " + ln)
+            else:
+                callvoid(b, "sagion_list_push_any", "ptr " + pv["v"] + ", ptr " + ev2 + ", i64 " + ln)
+            give {"v": "0", "t": "none"}
+        fail_at(e["line"], "E304", "push() needs a list first")
+    unsupported_at(e["line"], "calling '" + nm + "'")
+
+# ---------- codegen: statements ----------
+
+make emit_alloca(b, t, nm):
+    push(b["allocs"], "  " + nm + " = alloca " + llt(t))
+    give nm
+
+make ensure_alloca(b, G, nm, t):
+    when has_key(b["allocas"], nm):
+        give "%" + nm
+    b["allocas"][nm] = "%" + nm
+    emit_alloca(b, t, "%" + nm)
+    saved = b["out"]
+    b["out"] = b["allocs"]
+    zv = zero(b, G, t)
+    emit(b, "store " + llt(t) + " " + zv + ", ptr %" + nm)
+    b["allocs"] = b["out"]
+    b["out"] = saved
+    give "%" + nm
+
+make store_var(b, G, nm, v, t, env, line):
+    when b["unit"] != "" and not has_key(b["allocas"], nm) and has_key(G["units"][b["unit"]]["vars"], nm):
+        bv = convert(b, G, v, t, "any", line)
+        kp = str_lit(b, G, nm)
+        key = callv(b, "ptr", "sagion_val_text", "ptr " + kp)
+        callvoid(b, "sagion_dict_set", "ptr " + b["ns"] + ", ptr " + key + ", ptr " + bv)
+        give none
+    want = "any"
+    when has_key(env, nm):
+        want = env[nm]
+    slot = "%" + nm
+    when b["unit"] == "" and not has_key(b["allocas"], nm) and has_key(G["main_globals"], nm):
+        want = G["main_globals"][nm]
+        slot = "@sagion_g_" + nm
+    else:
+        # A name first assigned inside a failed handler is absent from
+        # the final env (handler scope is local); give it a slot and
+        # record its category in the handler env copy (slice 3).
+        when not has_key(env, nm):
+            want = t
+            env[nm] = want
+        ensure_alloca(b, G, nm, want)
+    when is_rc(want):
+        old = fresh(b)
+        emit(b, old + " = load " + llt(want) + ", ptr " + slot)
+        nv = convert(b, G, v, t, want, line)
+        callvoid(b, rc_dec(want), "ptr " + old)
+        emit(b, "store " + llt(want) + " " + nv + ", ptr " + slot)
+    else:
+        nv2 = convert(b, G, v, t, want, line)
+        emit(b, "store " + llt(want) + " " + nv2 + ", ptr " + slot)
+    give none
+
+make gen_block(b, G, stmts, env):
+    loop st in stmts:
+        when b["term"]:
+            stop
+        gen_stmt(b, G, st, env)
+    give none
+
+make gen_stmt(b, G, st, env):
+    k = st["k"]
+    when k == "use":
+        when has(["file", "web", "sys"], st["mod"]):
+            ns0 = callv(b, "ptr", "sagion_dict_new", "")
+            store_var(b, G, st["mod"], ns0, "dict", env, st["line"])
+            give none
+        tgt = none
+        fu = G["units"][b["unit"]]["fuses"]
+        when has_key(fu, st["mod"]):
+            tgt = fu[st["mod"]]
+        when tgt == none:
+            kp0 = str_ptr(b, G, st["mod"])
+            callvoid(b, "sagion_mod_missing", "ptr " + kp0 + ", i64 " + text(st["line"]))
+            ns1 = callv(b, "ptr", "sagion_dict_new", "")
+            store_var(b, G, st["mod"], ns1, "dict", env, st["line"])
+            give none
+        ns2 = callv(b, "ptr", "sagion_init_" + tgt, "i64 " + text(st["line"]))
+        store_var(b, G, st["mod"], ns2, "dict", env, st["line"])
+        when b["is_main"]:
+            emit(b, "store ptr " + ns2 + ", ptr @sagion_ns_" + tgt)
+        give none
+    when k == "make":
+        give none
+    when k == "kind":
+        kid9 = 0
+        ki9 = 0
+        loop kn9 in G["kind_order"]:
+            ki9 = ki9 + 1
+            kd9 = G["kinds"][kn9]
+            when kd9["unit"] == b["unit"] and kd9["name"] == st["name"] and kd9["line"] == st["line"]:
+                kid9 = ki9
+        when kid9 == 0:
+            unsupported_at(st["line"], "kind definitions inside a make")
+        callvoid(b, "sagion_kind_define", "i64 " + text(kid9))
+        give none
+    when k == "show":
+        i = 0
+        loop e in st["exprs"]:
+            v = expr(b, G, e, env)
+            when i > 0:
+                callvoid(b, "sagion_print_space", "")
+            when v["t"] == "int":
+                callvoid(b, "sagion_print_int", "i64 " + v["v"])
+            else when v["t"] == "float":
+                callvoid(b, "sagion_print_float", "double " + v["v"])
+            else when v["t"] == "bool":
+                z = fresh(b)
+                emit(b, z + " = zext i1 " + v["v"] + " to i64")
+                callvoid(b, "sagion_print_bool", "i64 " + z)
+            else when v["t"] == "text":
+                callvoid(b, "sagion_print_text", "ptr " + v["v"])
+            else when v["t"] == "list":
+                callvoid(b, "sagion_print_list", "ptr " + v["v"])
+            else when v["t"] == "any":
+                callvoid(b, "sagion_any_print", "ptr " + v["v"])
+            else when v["t"] == "dict" or v["t"] == "alist" or v["t"] == "obj":
+                bv = box(b, G, v["v"], v["t"])
+                callvoid(b, "sagion_any_print", "ptr " + bv)
+            else:
+                callvoid(b, "sagion_print_none", "")
+            release(b, v["v"], v["t"])
+            i = i + 1
+        callvoid(b, "sagion_print_nl", "")
+        give none
+    when k == "expr_stmt":
+        v2 = expr(b, G, st["val"], env)
+        release(b, v2["v"], v2["t"])
+        give none
+    when k == "assign":
+        gen_assign(b, G, st, env)
+        give none
+    when k == "when":
+        gen_when(b, G, st, env)
+        give none
+    when k == "loop_times":
+        cv = expr(b, G, st["count"], env)
+        cnt = convert(b, G, cv["v"], cv["t"], "int", 0)
+        neg = fresh(b)
+        emit(b, neg + " = icmp slt i64 " + cnt + ", 0")
+        cl = fresh(b)
+        emit(b, cl + " = select i1 " + neg + ", i64 0, i64 " + cnt)
+        counted_loop(b, G, cl, st["body"], env)
+        give none
+    when k == "repeat_when":
+        head = new_block(b, "rep_head")
+        body_bb = new_block(b, "rep_body")
+        end = new_block(b, "rep_end")
+        br(b, head)
+        to_block(b, head)
+        cv2 = expr(b, G, st["cond"], env)
+        cond = truthy(b, G, cv2["v"], cv2["t"])
+        release(b, cv2["v"], cv2["t"])
+        cbr(b, cond, body_bb, end)
+        to_block(b, body_bb)
+        push_loop(b, head, end)
+        gen_block(b, G, st["body"], env)
+        b["loops"] = pop_list(b["loops"])
+        when not b["term"]:
+            br(b, head)
+        to_block(b, end)
+        give none
+    when k == "loop_in":
+        gen_loop_in(b, G, st, env)
+        give none
+    when k == "give":
+        when b["is_main"]:
+            reset_try(b)
+            br(b, b["exit"])
+            give none
+        when st["val"] != none:
+            v3 = expr(b, G, st["val"], env)
+            cv3 = convert(b, G, v3["v"], v3["t"], b["ret_cat"], st["line"])
+            incref(b, cv3, b["ret_cat"])
+            emit(b, "store " + llt(b["ret_cat"]) + " " + cv3 + ", ptr " + b["ret_slot"])
+            release(b, v3["v"], v3["t"])
+        else:
+            zv = zero(b, G, b["ret_cat"])
+            emit(b, "store " + llt(b["ret_cat"]) + " " + zv + ", ptr " + b["ret_slot"])
+        reset_try(b)
+        br(b, b["exit"])
+        give none
+    when k == "attempt":
+        slot = callv(b, "ptr", "sagion_try_enter", "")
+        r = callv(b, "i32", "setjmp", "ptr " + slot)
+        cmp = fresh(b)
+        emit(b, cmp + " = icmp eq i32 " + r + ", 0")
+        body_bb = new_block(b, "try_body")
+        catch_bb = new_block(b, "try_catch")
+        after_bb = new_block(b, "try_after")
+        cbr(b, cmp, body_bb, catch_bb)
+        to_block(b, body_bb)
+        gen_block(b, G, st["body"], env)
+        when not b["term"]:
+            callvoid(b, "sagion_try_leave", "")
+            br(b, after_bb)
+        to_block(b, catch_bb)
+        when len(st["handler"]) > 0:
+            henv = dcopy(env)
+            when st["err"] != none:
+                henv[st["err"]] = "text"
+                ensure_alloca(b, G, st["err"], "text")
+                ev = callv(b, "ptr", "sagion_err_value", "")
+                emit(b, "store ptr " + ev + ", ptr %" + st["err"])
+            gen_block(b, G, st["handler"], henv)
+        when not b["term"]:
+            br(b, after_bb)
+        to_block(b, after_bb)
+        give none
+    when k == "stop":
+        reset_try_to_loop(b)
+        top = b["loops"][len(b["loops"]) - 1]
+        br(b, top[1])
+        give none
+    when k == "skip":
+        reset_try_to_loop(b)
+        top2 = b["loops"][len(b["loops"]) - 1]
+        br(b, top2[0])
+        give none
+    unsupported_at(st["line"], "statements of kind '" + k + "'")
+
+make pop_list(xs):
+    out = []
+    i = 0
+    repeat when i < len(xs) - 1:
+        push(out, xs[i])
+        i = i + 1
+    give out
+
+make has_attempt_deep(n):
+    when n["k"] == "attempt":
+        give true
+    loop c in frontlib.children(n):
+        when has_attempt_deep(c):
+            give true
+    give false
+
+make body_has_attempt2(stmts):
+    loop st in stmts:
+        when has_attempt_deep(st):
+            give true
+    give false
+
+make setup_try(b, body):
+    when body_has_attempt2(body):
+        b["has_attempt"] = true
+        emit_alloca(b, "int", "%try.base")
+        tv = callv(b, "i64", "sagion_try_depth_now", "")
+        emit(b, "store i64 " + tv + ", ptr %try.base")
+    give none
+
+make reset_try(b):
+    when b["has_attempt"]:
+        lv = fresh(b)
+        emit(b, lv + " = load i64, ptr %try.base")
+        callvoid(b, "sagion_try_set_depth", "i64 " + lv)
+    give none
+
+make push_loop(b, head, end):
+    slot = ""
+    when b["has_attempt"]:
+        b["tryn"] = b["tryn"] + 1
+        slot = "try_lp." + text(b["tryn"])
+        emit_alloca(b, "int", "%" + slot)
+        tv = callv(b, "i64", "sagion_try_depth_now", "")
+        emit(b, "store i64 " + tv + ", ptr %" + slot)
+    push(b["loops"], [head, end, slot])
+    give none
+
+make reset_try_to_loop(b):
+    when b["has_attempt"]:
+        top = b["loops"][len(b["loops"]) - 1]
+        when top[2] != "":
+            lv = fresh(b)
+            emit(b, lv + " = load i64, ptr %" + top[2])
+            callvoid(b, "sagion_try_set_depth", "i64 " + lv)
+    give none
+
+make counted_loop(b, G, cnt, body, env):
+    head = new_block(b, "loop_head")
+    body_bb = new_block(b, "loop_body")
+    incr = new_block(b, "loop_incr")
+    end = new_block(b, "loop_end")
+    ctr = "%ctr." + text(b["n"] + 1)
+    b["n"] = b["n"] + 1
+    emit_alloca(b, "int", ctr)
+    emit(b, "store i64 0, ptr " + ctr)
+    br(b, head)
+    to_block(b, head)
+    cur = fresh(b)
+    emit(b, cur + " = load i64, ptr " + ctr)
+    cd = fresh(b)
+    emit(b, cd + " = icmp slt i64 " + cur + ", " + cnt)
+    cbr(b, cd, body_bb, end)
+    to_block(b, body_bb)
+    push_loop(b, incr, end)
+    gen_block(b, G, body, env)
+    b["loops"] = pop_list(b["loops"])
+    when not b["term"]:
+        br(b, incr)
+    to_block(b, incr)
+    cur2 = fresh(b)
+    emit(b, cur2 + " = load i64, ptr " + ctr)
+    nx2 = fresh(b)
+    emit(b, nx2 + " = add i64 " + cur2 + ", 1")
+    emit(b, "store i64 " + nx2 + ", ptr " + ctr)
+    br(b, head)
+    to_block(b, end)
+    give none
+
+make gen_when(b, G, st, env):
+    cv = expr(b, G, st["cond"], env)
+    cond = truthy(b, G, cv["v"], cv["t"])
+    release(b, cv["v"], cv["t"])
+    then_bb = new_block(b, "when_then")
+    has_else = len(st["other"]) > 0
+    else_bb = ""
+    when has_else:
+        else_bb = new_block(b, "when_else")
+    end_bb = new_block(b, "when_end")
+    when has_else:
+        cbr(b, cond, then_bb, else_bb)
+    else:
+        cbr(b, cond, then_bb, end_bb)
+    to_block(b, then_bb)
+    gen_block(b, G, st["body"], env)
+    when not b["term"]:
+        br(b, end_bb)
+    when has_else:
+        to_block(b, else_bb)
+        gen_block(b, G, st["other"], env)
+        when not b["term"]:
+            br(b, end_bb)
+    to_block(b, end_bb)
+    give none
+
+make gen_loop_in(b, G, st, env):
+    iv = expr(b, G, st["it"], env)
+    it = iv["t"]
+    ln = text(st["line"])
+    when it == "dict" or it == "alist" or it == "any":
+        seq = iv["v"]
+        when it == "dict":
+            seq = callv(b, "ptr", "sagion_dict_keys", "ptr " + iv["v"])
+        when it == "any":
+            seq = callv(b, "ptr", "sagion_any_iterable", "ptr " + iv["v"] + ", i64 " + ln)
+        ensure_alloca(b, G, st["var"], "any")
+        child = dcopy(env)
+        child[st["var"]] = "any"
+        n2 = callv(b, "i64", "sagion_alist_len", "ptr " + seq)
+        head = new_block(b, "ain_head")
+        body_bb = new_block(b, "ain_body")
+        incr = new_block(b, "ain_incr")
+        end = new_block(b, "ain_end")
+        ctr = "%aidx." + text(b["n"] + 1)
+        b["n"] = b["n"] + 1
+        emit_alloca(b, "int", ctr)
+        emit(b, "store i64 0, ptr " + ctr)
+        br(b, head)
+        to_block(b, head)
+        ci = fresh(b)
+        emit(b, ci + " = load i64, ptr " + ctr)
+        cd = fresh(b)
+        emit(b, cd + " = icmp slt i64 " + ci + ", " + n2)
+        cbr(b, cd, body_bb, end)
+        to_block(b, body_bb)
+        push_loop(b, incr, end)
+        ci2 = fresh(b)
+        emit(b, ci2 + " = load i64, ptr " + ctr)
+        val = callv(b, "ptr", "sagion_alist_get", "ptr " + seq + ", i64 " + ci2 + ", i64 " + ln)
+        store_var(b, G, st["var"], val, "any", child, st["line"])
+        gen_block(b, G, st["body"], child)
+        b["loops"] = pop_list(b["loops"])
+        when not b["term"]:
+            br(b, incr)
+        to_block(b, incr)
+        ci3 = fresh(b)
+        emit(b, ci3 + " = load i64, ptr " + ctr)
+        nx3 = fresh(b)
+        emit(b, nx3 + " = add i64 " + ci3 + ", 1")
+        emit(b, "store i64 " + nx3 + ", ptr " + ctr)
+        br(b, head)
+        to_block(b, end)
+        when it != "alist":
+            release(b, seq, "alist")
+        release(b, iv["v"], it)
+        give none
+    when it == "list":
+        ensure_alloca(b, G, st["var"], "float")
+        child2 = dcopy(env)
+        child2[st["var"]] = "float"
+        n3 = callv(b, "i64", "sagion_list_len", "ptr " + iv["v"])
+        head2 = new_block(b, "in_head")
+        body2 = new_block(b, "in_body")
+        incr2 = new_block(b, "in_incr")
+        end2 = new_block(b, "in_end")
+        ctr2 = "%idx." + text(b["n"] + 1)
+        b["n"] = b["n"] + 1
+        emit_alloca(b, "int", ctr2)
+        emit(b, "store i64 0, ptr " + ctr2)
+        br(b, head2)
+        to_block(b, head2)
+        cj = fresh(b)
+        emit(b, cj + " = load i64, ptr " + ctr2)
+        cd2 = fresh(b)
+        emit(b, cd2 + " = icmp slt i64 " + cj + ", " + n3)
+        cbr(b, cd2, body2, end2)
+        to_block(b, body2)
+        push_loop(b, incr2, end2)
+        cj2 = fresh(b)
+        emit(b, cj2 + " = load i64, ptr " + ctr2)
+        val2 = callv(b, "double", "sagion_list_get", "ptr " + iv["v"] + ", i64 " + cj2 + ", i64 " + ln)
+        emit(b, "store double " + val2 + ", ptr %" + st["var"])
+        gen_block(b, G, st["body"], child2)
+        b["loops"] = pop_list(b["loops"])
+        when not b["term"]:
+            br(b, incr2)
+        to_block(b, incr2)
+        cj3 = fresh(b)
+        emit(b, cj3 + " = load i64, ptr " + ctr2)
+        nx4 = fresh(b)
+        emit(b, nx4 + " = add i64 " + cj3 + ", 1")
+        emit(b, "store i64 " + nx4 + ", ptr " + ctr2)
+        br(b, head2)
+        to_block(b, end2)
+        give none
+    when it == "text":
+        ensure_alloca(b, G, st["var"], "text")
+        child3 = dcopy(env)
+        child3[st["var"]] = "text"
+        n4 = callv(b, "i64", "sagion_str_len", "ptr " + iv["v"])
+        head3 = new_block(b, "in_head")
+        body3 = new_block(b, "in_body")
+        incr3 = new_block(b, "in_incr")
+        end3 = new_block(b, "in_end")
+        ctr3 = "%idx." + text(b["n"] + 1)
+        b["n"] = b["n"] + 1
+        emit_alloca(b, "int", ctr3)
+        emit(b, "store i64 0, ptr " + ctr3)
+        br(b, head3)
+        to_block(b, head3)
+        ck = fresh(b)
+        emit(b, ck + " = load i64, ptr " + ctr3)
+        cd3 = fresh(b)
+        emit(b, cd3 + " = icmp slt i64 " + ck + ", " + n4)
+        cbr(b, cd3, body3, end3)
+        to_block(b, body3)
+        push_loop(b, incr3, end3)
+        ck2 = fresh(b)
+        emit(b, ck2 + " = load i64, ptr " + ctr3)
+        ch = callv(b, "ptr", "sagion_str_at", "ptr " + iv["v"] + ", i64 " + ck2 + ", i64 " + ln)
+        store_var(b, G, st["var"], ch, "text", child3, st["line"])
+        gen_block(b, G, st["body"], child3)
+        b["loops"] = pop_list(b["loops"])
+        when not b["term"]:
+            br(b, incr3)
+        to_block(b, incr3)
+        ck3 = fresh(b)
+        emit(b, ck3 + " = load i64, ptr " + ctr3)
+        nx5 = fresh(b)
+        emit(b, nx5 + " = add i64 " + ck3 + ", 1")
+        emit(b, "store i64 " + nx5 + ", ptr " + ctr3)
+        br(b, head3)
+        to_block(b, end3)
+        release(b, iv["v"], it)
+        give none
+    fail_at(st["line"], "E204", "can't loop over that kind of value")
+
+make gen_assign(b, G, st, env):
+    tg = st["target"]
+    ln = text(st["line"])
+    when tg["k"] == "index":
+        ov = expr(b, G, tg["obj"], env)
+        iv = expr(b, G, tg["idx"], env)
+        v = expr(b, G, st["val"], env)
+        ot = ov["t"]
+        when ot == "dict":
+            kb = convert(b, G, iv["v"], iv["t"], "any", st["line"])
+            key = callv(b, "ptr", "sagion_key_from_val", "ptr " + kb + ", i64 " + ln)
+            when st["op"] != "=":
+                cur = callv(b, "ptr", "sagion_dict_get", "ptr " + ov["v"] + ", ptr " + key + ", i64 " + ln)
+                kb2 = convert(b, G, iv["v"], iv["t"], "any", st["line"])
+                key2 = callv(b, "ptr", "sagion_key_from_val", "ptr " + kb2 + ", i64 " + ln)
+                nv = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur, "t": "any"}, v, false)
+                nb = convert(b, G, nv["v"], nv["t"], "any", st["line"])
+                callvoid(b, "sagion_dict_set", "ptr " + ov["v"] + ", ptr " + key2 + ", ptr " + nb)
+            else:
+                vb = convert(b, G, v["v"], v["t"], "any", st["line"])
+                callvoid(b, "sagion_dict_set", "ptr " + ov["v"] + ", ptr " + key + ", ptr " + vb)
+            release(b, ov["v"], ot)
+            release(b, iv["v"], iv["t"])
+            when st["op"] == "=":
+                when v["t"] == "list" or v["t"] == "alist" or v["t"] == "dict" or v["t"] == "obj":
+                    release(b, v["v"], v["t"])
+            give none
+        when ot == "alist":
+            when st["op"] != "=":
+                ii = convert(b, G, iv["v"], iv["t"], "int", st["line"])
+                cur2 = callv(b, "ptr", "sagion_alist_get", "ptr " + ov["v"] + ", i64 " + ii + ", i64 " + ln)
+                v = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur2, "t": "any"}, v, false)
+            ii2 = convert(b, G, iv["v"], iv["t"], "int", st["line"])
+            vb2 = convert(b, G, v["v"], v["t"], "any", st["line"])
+            callvoid(b, "sagion_alist_set", "ptr " + ov["v"] + ", i64 " + ii2 + ", ptr " + vb2 + ", i64 " + ln)
+            release(b, ov["v"], ot)
+            release(b, iv["v"], iv["t"])
+            when st["op"] == "=":
+                when v["t"] == "list" or v["t"] == "alist" or v["t"] == "dict" or v["t"] == "obj":
+                    release(b, v["v"], v["t"])
+            give none
+        when ot == "any":
+            when st["op"] != "=":
+                ib = convert(b, G, iv["v"], iv["t"], "any", st["line"])
+                cur3 = callv(b, "ptr", "sagion_any_index", "ptr " + ov["v"] + ", ptr " + ib + ", i64 " + ln)
+                v = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur3, "t": "any"}, v, false)
+            ib2 = convert(b, G, iv["v"], iv["t"], "any", st["line"])
+            vb3 = convert(b, G, v["v"], v["t"], "any", st["line"])
+            callvoid(b, "sagion_any_index_set", "ptr " + ov["v"] + ", ptr " + ib2 + ", ptr " + vb3 + ", i64 " + ln)
+            release(b, ov["v"], ot)
+            release(b, iv["v"], iv["t"])
+            when st["op"] == "=":
+                when v["t"] == "list" or v["t"] == "alist" or v["t"] == "dict" or v["t"] == "obj":
+                    release(b, v["v"], v["t"])
+            give none
+        when st["op"] != "=":
+            ii3 = convert(b, G, iv["v"], iv["t"], "int", 0)
+            cur4 = callv(b, "double", "sagion_list_get", "ptr " + ov["v"] + ", i64 " + ii3 + ", i64 " + ln)
+            v = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur4, "t": "float"}, v, false)
+        when not is_num_t(v["t"]) and v["t"] != "none":
+            fail_at(st["line"], "E305", "that kind of value can't be stored in a number list")
+        ii4 = convert(b, G, iv["v"], iv["t"], "int", 0)
+        fv = convert(b, G, v["v"], v["t"], "float", 0)
+        callvoid(b, "sagion_list_set", "ptr " + ov["v"] + ", i64 " + ii4 + ", double " + fv + ", i64 " + ln)
+        release(b, ov["v"], ot)
+        release(b, iv["v"], iv["t"])
+        give none
+    when tg["k"] == "attr":
+        ov2 = expr(b, G, tg["obj"], env)
+        when ov2["t"] == "obj":
+            v9 = expr(b, G, st["val"], env)
+            when st["op"] != "=":
+                cur9 = callv(b, "ptr", "sagion_obj_field", "ptr " + ov2["v"] + ", ptr " + str_ptr(b, G, tg["attr"]) + ", i64 " + ln)
+                v9 = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur9, "t": "any"}, v9, false)
+            vb9 = convert(b, G, v9["v"], v9["t"], "any", st["line"])
+            callvoid(b, "sagion_obj_set_field", "ptr " + ov2["v"] + ", ptr " + str_ptr(b, G, tg["attr"]) + ", ptr " + vb9)
+            release(b, ov2["v"], ov2["t"])
+            when st["op"] == "=":
+                when v9["t"] == "list" or v9["t"] == "alist" or v9["t"] == "dict" or v9["t"] == "obj":
+                    release(b, v9["v"], v9["t"])
+            give none
+        dv = ov2["v"]
+        when ov2["t"] != "dict":
+            dv = callv(b, "ptr", "sagion_unbox_dict", "ptr " + ov2["v"] + ", i64 " + ln)
+        v2 = expr(b, G, st["val"], env)
+        when st["op"] != "=":
+            kp = str_lit(b, G, tg["attr"])
+            key3 = callv(b, "ptr", "sagion_val_text", "ptr " + kp)
+            cur5 = callv(b, "ptr", "sagion_dict_get", "ptr " + dv + ", ptr " + key3 + ", i64 " + ln)
+            v2 = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur5, "t": "any"}, v2, false)
+        kp2 = str_lit(b, G, tg["attr"])
+        key4 = callv(b, "ptr", "sagion_val_text", "ptr " + kp2)
+        vb4 = convert(b, G, v2["v"], v2["t"], "any", st["line"])
+        callvoid(b, "sagion_dict_set", "ptr " + dv + ", ptr " + key4 + ", ptr " + vb4)
+        release(b, ov2["v"], ov2["t"])
+        when st["op"] == "=":
+            when v2["t"] == "list" or v2["t"] == "alist" or v2["t"] == "dict" or v2["t"] == "obj":
+                release(b, v2["v"], v2["t"])
+        give none
+    nm = tg["name"]
+    when st["op"] == "=":
+        v3 = expr(b, G, st["val"], env)
+        store_var(b, G, nm, v3["v"], v3["t"], env, st["line"])
+        when b["unit"] != "" and not has_key(b["allocas"], nm) and has_key(G["units"][b["unit"]]["vars"], nm):
+            when v3["t"] == "list" or v3["t"] == "alist" or v3["t"] == "dict" or v3["t"] == "obj":
+                release(b, v3["v"], v3["t"])
+        give none
+    when not has_key(b["allocas"], nm) and has_key(G["main_globals"], nm):
+        gt2 = G["main_globals"][nm]
+        cur7 = fresh(b)
+        emit(b, cur7 + " = load " + llt(gt2) + ", ptr @sagion_g_" + nm)
+        v5 = expr(b, G, st["val"], env)
+        nv3 = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur7, "t": gt2}, v5, false)
+        store_var(b, G, nm, nv3["v"], nv3["t"], env, st["line"])
+        give none
+    when b["unit"] != "" and not has_key(b["allocas"], nm) and has_key(G["units"][b["unit"]]["vars"], nm):
+        kp3 = str_lit(b, G, nm)
+        key5 = callv(b, "ptr", "sagion_val_text", "ptr " + kp3)
+        cur8 = callv(b, "ptr", "sagion_dict_get", "ptr " + b["ns"] + ", ptr " + key5 + ", i64 " + ln)
+        callvoid(b, "sagion_val_decref", "ptr " + key5)
+        v6 = expr(b, G, st["val"], env)
+        nv4 = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur8, "t": "any"}, v6, false)
+        store_var(b, G, nm, nv4["v"], nv4["t"], env, st["line"])
+        give none
+    slot = "%" + nm
+    cur6 = fresh(b)
+    emit(b, cur6 + " = load " + llt(env[nm]) + ", ptr " + slot)
+    v4 = expr(b, G, st["val"], env)
+    nv2 = binop_values(b, G, {"k": "bin", "line": st["line"], "op": sub(st["op"], 0, 1)}, {"v": cur6, "t": env[nm]}, v4, false)
+    store_var(b, G, nm, nv2["v"], nv2["t"], env, st["line"])
+    give none
+
+# ---------- codegen: whole functions ----------
+
+make new_builder(is_main, ret_cat):
+    b = {}
+    b["out"] = []
+    b["allocs"] = []
+    b["n"] = 0
+    b["blk"] = 0
+    b["term"] = false
+    b["cur"] = "entry.0"
+    b["allocas"] = {}
+    b["loops"] = []
+    b["exit"] = "exit.0"
+    b["ret_slot"] = ""
+    b["ret_cat"] = ret_cat
+    b["is_main"] = is_main
+    b["unit"] = ""
+    b["ns"] = ""
+    b["has_attempt"] = false
+    b["tryn"] = 0
+    b["margc"] = 0
+    give b
+
+make setup_slots(b, G, final):
+    loop nm in final:
+        when not (b["is_main"] and has_key(G["main_globals"], nm)):
+            b["allocas"][nm] = "%" + nm
+            emit_alloca(b, final[nm], "%" + nm)
+    give none
+
+make finish_function(b, G, final, rel_names, rel_globals):
+    when not b["term"]:
+        br(b, b["exit"])
+    to_block(b, b["exit"])
+    loop nm in rel_names:
+        lv = fresh(b)
+        emit(b, lv + " = load " + llt(final[nm]) + ", ptr %" + nm)
+        callvoid(b, rc_dec(final[nm]), "ptr " + lv)
+    loop gnm in rel_globals:
+        lv2 = fresh(b)
+        emit(b, lv2 + " = load " + llt(rel_globals[gnm]) + ", ptr @sagion_g_" + gnm)
+        callvoid(b, rc_dec(rel_globals[gnm]), "ptr " + lv2)
+    give none
+
+make build_function(G, node, sig):
+    G["cur"] = ""
+    penv = {}
+    loop pr in sig["params"]:
+        penv[pr[0]] = pr[1]
+    G["in_make"] = true
+    final = block_top(G, node["body"], penv, node["params"])
+    b = new_builder(false, sig["ret"])
+    setup_slots(b, G, final)
+    setup_try(b, node["body"])
+    b["ret_slot"] = "%ret.slot"
+    emit_alloca(b, sig["ret"], "%ret.slot")
+    zv = zero(b, G, sig["ret"])
+    emit(b, "store " + llt(sig["ret"]) + " " + zv + ", ptr %ret.slot")
+    ai = 0
+    loop pr2 in sig["params"]:
+        emit(b, "store " + llt(pr2[1]) + " %arg." + text(ai) + ", ptr %" + pr2[0])
+        when is_rc(pr2[1]):
+            callvoid(b, rc_inc(pr2[1]), "ptr %arg." + text(ai))
+        ai = ai + 1
+    loop nm2 in final:
+        when not has_key(penv, nm2):
+            zv2 = zero(b, G, final[nm2])
+            emit(b, "store " + llt(final[nm2]) + " " + zv2 + ", ptr %" + nm2)
+    gen_block(b, G, node["body"], final)
+    rel = []
+    loop nm3 in final:
+        when is_rc(final[nm3]):
+            push(rel, nm3)
+    finish_function(b, G, final, rel, {})
+    G["in_make"] = false
+    rv = fresh(b)
+    emit(b, rv + " = load " + llt(sig["ret"]) + ", ptr %ret.slot")
+    emit(b, "ret " + llt(sig["ret"]) + " " + rv)
+    parts = []
+    ai2 = 0
+    loop pr3 in sig["params"]:
+        push(parts, llt(pr3[1]) + " %arg." + text(ai2))
+        ai2 = ai2 + 1
+    head = "define " + llt(sig["ret"]) + " @sagion_fn_" + node["name"] + "(" + join(", ", parts) + ") {{"
+    give [head, "entry.0:"] + b["allocs"] + b["out"] + ["}"]
+
+make build_mod_function(G, uname, node, sig):
+    set_unit(G, uname)
+    penv = {}
+    loop pr in sig["params"]:
+        penv[pr[0]] = pr[1]
+    G["in_make"] = true
+    final = block_top(G, node["body"], penv, node["params"])
+    b = new_builder(false, sig["ret"])
+    b["unit"] = uname
+    b["ns"] = "%arg.0"
+    setup_slots(b, G, final)
+    setup_try(b, node["body"])
+    b["ret_slot"] = "%ret.slot"
+    emit_alloca(b, sig["ret"], "%ret.slot")
+    zv = zero(b, G, sig["ret"])
+    emit(b, "store " + llt(sig["ret"]) + " " + zv + ", ptr %ret.slot")
+    ai = 0
+    loop pr2 in sig["params"]:
+        emit(b, "store " + llt(pr2[1]) + " %arg." + text(ai + 1) + ", ptr %" + pr2[0])
+        when is_rc(pr2[1]):
+            callvoid(b, rc_inc(pr2[1]), "ptr %arg." + text(ai + 1))
+        ai = ai + 1
+    loop nm2 in final:
+        when not has_key(penv, nm2) and has_key(b["allocas"], nm2):
+            zv2 = zero(b, G, final[nm2])
+            emit(b, "store " + llt(final[nm2]) + " " + zv2 + ", ptr %" + nm2)
+    gen_block(b, G, node["body"], final)
+    rel = []
+    loop nm3 in final:
+        when is_rc(final[nm3]) and has_key(b["allocas"], nm3):
+            push(rel, nm3)
+    finish_function(b, G, final, rel, {})
+    G["in_make"] = false
+    rv = fresh(b)
+    emit(b, rv + " = load " + llt(sig["ret"]) + ", ptr %ret.slot")
+    emit(b, "ret " + llt(sig["ret"]) + " " + rv)
+    parts = ["ptr %arg.0"]
+    ai2 = 0
+    loop pr3 in sig["params"]:
+        push(parts, llt(pr3[1]) + " %arg." + text(ai2 + 1))
+        ai2 = ai2 + 1
+    head = "define " + llt(sig["ret"]) + " @sagion_mf." + uname + "." + node["name"] + "(" + join(", ", parts) + ") {{"
+    set_unit(G, "")
+    give [head, "entry.0:"] + b["allocs"] + b["out"] + ["}"]
+
+make build_init(G, uname):
+    set_unit(G, uname)
+    u = G["units"][uname]
+    G["in_make"] = false
+    final = block_top(G, u["prog"]["body"], {}, [])
+    b = new_builder(false, "dict")
+    b["unit"] = uname
+    setup_try(b, u["prog"]["body"])
+    ns = callv(b, "ptr", "sagion_dict_new", "")
+    b["ns"] = ns
+    kp = str_ptr(b, G, uname)
+    callvoid(b, "sagion_mod_enter", "ptr " + kp + ", i64 %arg.0")
+    gen_block(b, G, u["prog"]["body"], final)
+    when not b["term"]:
+        br(b, b["exit"])
+    to_block(b, b["exit"])
+    callvoid(b, "sagion_mod_leave", "")
+    emit(b, "ret ptr " + ns)
+    set_unit(G, "")
+    give ["define ptr @sagion_init_" + uname + "(i64 %arg.0) {{", "entry.0:"] + b["allocs"] + b["out"] + ["}"]
+
+make build_method(G, kname, mname, sig):
+    kd = G["kinds"][kname]
+    set_unit(G, kd["unit"])
+    node = sig["node"]
+    penv = {}
+    loop pr in sig["params"]:
+        penv[pr[0]] = pr[1]
+    penv["this"] = "obj"
+    G["in_make"] = true
+    final = block_top(G, node["body"], penv, node["params"])
+    b = new_builder(false, "any")
+    b["unit"] = kd["unit"]
+    setup_slots(b, G, final)
+    setup_try(b, node["body"])
+    b["ret_slot"] = "%ret.slot"
+    emit_alloca(b, "any", "%ret.slot")
+    nv = callv(b, "ptr", "sagion_val_none", "")
+    emit(b, "store ptr " + nv + ", ptr %ret.slot")
+    want = len(sig["params"])
+    bad = fresh(b)
+    emit(b, bad + " = icmp ne i64 %arg.2, " + text(want))
+    err_bb = new_block(b, "arity_err")
+    ok_bb = new_block(b, "arity_ok")
+    cbr(b, bad, err_bb, ok_bb)
+    to_block(b, err_bb)
+    callvoid(b, "sagion_arity", "i64 %arg.3, ptr " + str_ptr(b, G, mname) + ", i64 " + text(want) + ", i64 %arg.2")
+    emit(b, "unreachable")
+    b["term"] = true
+    to_block(b, ok_bb)
+    this_obj = callv(b, "ptr", "sagion_unbox_obj", "ptr %arg.0, i64 0")
+    emit(b, "store ptr " + this_obj + ", ptr %this")
+    callvoid(b, "sagion_obj_inc", "ptr " + this_obj)
+    ai = 0
+    loop pr2 in sig["params"]:
+        gp = fresh(b)
+        emit(b, gp + " = getelementptr ptr, ptr %arg.1, i64 " + text(ai))
+        bv = fresh(b)
+        emit(b, bv + " = load ptr, ptr " + gp)
+        v = convert(b, G, bv, "any", pr2[1], node["line"])
+        when pr2[1] == "any":
+            callvoid(b, "sagion_val_incref", "ptr " + v)
+        emit(b, "store " + llt(pr2[1]) + " " + v + ", ptr %" + pr2[0])
+        ai = ai + 1
+    loop nm2 in final:
+        when not has_key(penv, nm2) and has_key(b["allocas"], nm2):
+            zv2 = zero(b, G, final[nm2])
+            emit(b, "store " + llt(final[nm2]) + " " + zv2 + ", ptr %" + nm2)
+    gen_block(b, G, node["body"], final)
+    rel = []
+    loop nm3 in final:
+        when is_rc(final[nm3]) and has_key(b["allocas"], nm3):
+            push(rel, nm3)
+    finish_function(b, G, final, rel, {})
+    G["in_make"] = false
+    rv = fresh(b)
+    emit(b, rv + " = load ptr, ptr %ret.slot")
+    emit(b, "ret ptr " + rv)
+    head = "define ptr @sagion_m." + kd["unit"] + "." + kd["name"] + "." + text(kd["occ"]) + "." + mname + "(ptr %arg.0, ptr %arg.1, i64 %arg.2, i64 %arg.3) {{"
+    set_unit(G, "")
+    give [head, "entry.0:"] + b["allocs"] + b["out"] + ["}"]
+
+make build_main(G, prog):
+    G["in_make"] = false
+    final = block_top(G, prog["body"], {}, [])
+    b = new_builder(true, "none")
+    setup_slots(b, G, final)
+    setup_try(b, prog["body"])
+    ac = fresh(b)
+    emit(b, ac + " = sext i32 %arg.0 to i64")
+    callvoid(b, "sagion_sys_init", "i64 " + ac + ", ptr %arg.1")
+    loop nm in final:
+        when has_key(b["allocas"], nm):
+            zv = zero(b, G, final[nm])
+            emit(b, "store " + llt(final[nm]) + " " + zv + ", ptr %" + nm)
+    kid = 0
+    loop kkey in G["kind_order"]:
+        kid = kid + 1
+        kd = G["kinds"][kkey]
+        callvoid(b, "sagion_kind_register", "i64 " + text(kid) + ", ptr " + str_ptr(b, G, kd["name"]))
+        loop mname in kd["methods"]:
+            callvoid(b, "sagion_method_register", "i64 " + text(kid) + ", ptr " + str_ptr(b, G, mname) + ", ptr @sagion_m." + kd["unit"] + "." + kd["name"] + "." + text(kd["occ"]) + "." + mname)
+    gen_block(b, G, prog["body"], final)
+    rel = []
+    loop nm2 in final:
+        when is_rc(final[nm2]) and has_key(b["allocas"], nm2):
+            push(rel, nm2)
+    grel = {}
+    loop nm3 in G["main_globals"]:
+        when is_rc(G["main_globals"][nm3]):
+            grel[nm3] = G["main_globals"][nm3]
+    finish_function(b, G, final, rel, grel)
+    emit(b, "ret i32 0")
+    give ["define i32 @main(i32 %arg.0, ptr %arg.1) {{", "entry.0:"] + b["allocs"] + b["out"] + ["}"]
+
+make runtime_declares():
+    d = []
+    push(d, "declare ptr @sagion_str_new(ptr, i64)")
+    push(d, "declare ptr @sagion_str_concat(ptr, ptr)")
+    push(d, "declare i64 @sagion_str_eq(ptr, ptr)")
+    push(d, "declare i64 @sagion_str_cmp(ptr, ptr)")
+    push(d, "declare i64 @sagion_str_len(ptr)")
+    push(d, "declare ptr @sagion_str_at(ptr, i64, i64)")
+    push(d, "declare void @sagion_str_incref(ptr)")
+    push(d, "declare void @sagion_str_decref(ptr)")
+    push(d, "declare ptr @sagion_str_from_int(i64)")
+    push(d, "declare ptr @sagion_str_from_float(double)")
+    push(d, "declare ptr @sagion_str_from_bool(i64)")
+    push(d, "declare ptr @sagion_str_from_list(ptr)")
+    push(d, "declare double @sagion_str_to_num(ptr)")
+    push(d, "declare ptr @sagion_str_upper(ptr)")
+    push(d, "declare ptr @sagion_str_lower(ptr)")
+    push(d, "declare ptr @sagion_str_trim(ptr)")
+    push(d, "declare ptr @sagion_str_replace(ptr, ptr, ptr)")
+    push(d, "declare i64 @sagion_str_contains(ptr, ptr)")
+    push(d, "declare i64 @sagion_str_starts(ptr, ptr)")
+    push(d, "declare ptr @sagion_str_split(ptr, ptr)")
+    push(d, "declare ptr @sagion_str_split_ws(ptr)")
+    push(d, "declare ptr @sagion_str_lines(ptr)")
+    push(d, "declare ptr @sagion_list_new()")
+    push(d, "declare ptr @sagion_list_push(ptr, double)")
+    push(d, "declare void @sagion_list_append(ptr, double)")
+    push(d, "declare void @sagion_any_push(ptr, ptr, i64)")
+    push(d, "declare void @sagion_list_push_any(ptr, ptr, i64)")
+    push(d, "declare double @sagion_list_get(ptr, i64, i64)")
+    push(d, "declare void @sagion_list_set(ptr, i64, double, i64)")
+    push(d, "declare i64 @sagion_list_len(ptr)")
+    push(d, "declare double @sagion_list_sum(ptr)")
+    push(d, "declare void @sagion_list_incref(ptr)")
+    push(d, "declare void @sagion_list_decref(ptr)")
+    push(d, "declare ptr @sagion_list_concat(ptr, ptr)")
+    push(d, "declare ptr @sagion_list_repeat(ptr, i64)")
+    push(d, "declare i64 @sagion_list_contains(ptr, double)")
+    push(d, "declare ptr @sagion_list_range(i64)")
+    push(d, "declare ptr @sagion_str_repeat(ptr, i64)")
+    push(d, "declare ptr @sagion_ask(ptr, i64)")
+    push(d, "declare ptr @sagion_file_read(ptr, i64)")
+    push(d, "declare void @sagion_file_write(ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_web_fetch(ptr, i64)")
+    push(d, "declare ptr @sagion_fetch_removed(i64)")
+    push(d, "declare void @sagion_sys_init(i64, ptr)")
+    push(d, "declare ptr @sagion_sys_args()")
+    push(d, "declare void @sagion_sys_error(ptr)")
+    push(d, "declare void @sagion_sys_exit(i64)")
+    push(d, "declare void @sagion_sys_exit_any(ptr, i64)")
+    push(d, "declare ptr @sagion_sys_env(ptr)")
+    push(d, "declare void @sagion_mod_enter(ptr, i64)")
+    push(d, "declare void @sagion_mod_leave()")
+    push(d, "declare void @sagion_mod_missing(ptr, i64)")
+    push(d, "declare ptr @sagion_try_enter()")
+    push(d, "declare void @sagion_try_leave()")
+    push(d, "declare i64 @sagion_try_depth_now()")
+    push(d, "declare void @sagion_try_set_depth(i64)")
+    push(d, "declare ptr @sagion_err_value()")
+    push(d, "declare i32 @setjmp(ptr)")
+    push(d, "declare ptr @sagion_obj_new(i64, i64)")
+    push(d, "declare ptr @sagion_obj_field(ptr, ptr, i64)")
+    push(d, "declare void @sagion_obj_set_field(ptr, ptr, ptr)")
+    push(d, "declare ptr @sagion_method_call(ptr, ptr, ptr, i64, i64)")
+    push(d, "declare void @sagion_kind_register(i64, ptr)")
+    push(d, "declare void @sagion_kind_define(i64)")
+    push(d, "declare void @sagion_method_register(i64, ptr, ptr)")
+    push(d, "declare void @sagion_arity(i64, ptr, i64, i64)")
+    push(d, "declare ptr @sagion_list_to_alist(ptr)")
+    push(d, "declare ptr @sagion_alist_new()")
+    push(d, "declare void @sagion_alist_push(ptr, ptr)")
+    push(d, "declare ptr @sagion_alist_get(ptr, i64, i64)")
+    push(d, "declare void @sagion_alist_set(ptr, i64, ptr, i64)")
+    push(d, "declare i64 @sagion_alist_len(ptr)")
+    push(d, "declare void @sagion_alist_incref(ptr)")
+    push(d, "declare void @sagion_alist_decref(ptr)")
+    push(d, "declare ptr @sagion_alist_join(ptr, ptr, i64)")
+    push(d, "declare double @sagion_alist_sum(ptr, i64)")
+    push(d, "declare i64 @sagion_alist_contains(ptr, ptr)")
+    push(d, "declare ptr @sagion_dict_new()")
+    push(d, "declare void @sagion_dict_set(ptr, ptr, ptr)")
+    push(d, "declare ptr @sagion_dict_get(ptr, ptr, i64)")
+    push(d, "declare i64 @sagion_dict_len(ptr)")
+    push(d, "declare i64 @sagion_dict_has(ptr, ptr)")
+    push(d, "declare i64 @sagion_any_contains(ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_dict_keys(ptr)")
+    push(d, "declare void @sagion_dict_incref(ptr)")
+    push(d, "declare void @sagion_dict_decref(ptr)")
+    push(d, "declare ptr @sagion_val_none()")
+    push(d, "declare ptr @sagion_val_int(i64)")
+    push(d, "declare ptr @sagion_val_float(double)")
+    push(d, "declare ptr @sagion_val_bool(i64)")
+    push(d, "declare ptr @sagion_val_text(ptr)")
+    push(d, "declare ptr @sagion_val_list(ptr)")
+    push(d, "declare ptr @sagion_val_alist(ptr)")
+    push(d, "declare ptr @sagion_val_dict(ptr)")
+    push(d, "declare ptr @sagion_val_obj(ptr)")
+    push(d, "declare void @sagion_val_incref(ptr)")
+    push(d, "declare void @sagion_val_decref(ptr)")
+    push(d, "declare ptr @sagion_val_render(ptr)")
+    push(d, "declare ptr @sagion_any_add(ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_any_sub(ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_any_mul(ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_any_div(ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_any_mod(ptr, ptr, i64)")
+    push(d, "declare i64 @sagion_any_cmp(ptr, ptr, i64, i64)")
+    push(d, "declare i64 @sagion_any_truthy(ptr)")
+    push(d, "declare void @sagion_any_print(ptr)")
+    push(d, "declare i64 @sagion_any_len(ptr, i64)")
+    push(d, "declare ptr @sagion_any_abs(ptr, i64)")
+    push(d, "declare ptr @sagion_any_index(ptr, ptr, i64)")
+    push(d, "declare void @sagion_any_index_set(ptr, ptr, ptr, i64)")
+    push(d, "declare ptr @sagion_any_iterable(ptr, i64)")
+    push(d, "declare i64 @sagion_unbox_int(ptr, i64)")
+    push(d, "declare double @sagion_unbox_float(ptr, i64)")
+    push(d, "declare ptr @sagion_unbox_text(ptr, i64)")
+    push(d, "declare i64 @sagion_unbox_bool(ptr)")
+    push(d, "declare ptr @sagion_unbox_alist(ptr, i64)")
+    push(d, "declare ptr @sagion_unbox_dict(ptr, i64)")
+    push(d, "declare ptr @sagion_unbox_obj(ptr, i64)")
+    push(d, "declare ptr @sagion_key_from_val(ptr, i64)")
+    push(d, "declare void @sagion_err_div0(i64)")
+    push(d, "declare ptr @sagion_num_from_val(ptr, i64)")
+    push(d, "declare double @sagion_sqrt_checked(double, i64)")
+    push(d, "declare double @fmod(double, double)")
+    push(d, "declare double @floor(double)")
+    push(d, "declare double @ceil(double)")
+    push(d, "declare double @rint(double)")
+    push(d, "declare double @fabs(double)")
+    push(d, "declare void @sagion_obj_inc(ptr)")
+    push(d, "declare void @sagion_obj_dec(ptr)")
+    push(d, "declare void @sagion_print_int(i64)")
+    push(d, "declare void @sagion_print_float(double)")
+    push(d, "declare void @sagion_print_bool(i64)")
+    push(d, "declare void @sagion_print_text(ptr)")
+    push(d, "declare void @sagion_print_none()")
+    push(d, "declare void @sagion_print_list(ptr)")
+    push(d, "declare void @sagion_print_space()")
+    push(d, "declare void @sagion_print_nl()")
+    give d
+
+make global_decls(G):
+    d = []
+    loop un in G["units"]:
+        when un != "":
+            push(d, "@sagion_ns_" + un + " = global ptr null")
+    loop nm in G["main_globals"]:
+        t = G["main_globals"][nm]
+        z = "null"
+        when t == "int" or t == "bool":
+            z = "0"
+        when t == "float":
+            z = "0.0"
+        push(d, "@sagion_g_" + nm + " = global " + llt(t) + " " + z)
+    give d
+
+make find_bad(stmts):
+    loop st in stmts:
+        r = find_bad_node(st)
+        when r != none:
+            give r
+    give none
+
+make find_bad_node(n):
+    loop c in frontlib.children(n):
+        r = find_bad_node(c)
+        when r != none:
+            give r
+    give none
+
+make compile_program(G, prog):
+    mfinal = block_top(G, prog["body"], {}, [])
+    G["main_final"] = mfinal
+    gn = {"items": []}
+    loop fname0 in G["order"]:
+        collect_global_names(G["funcs"][fname0]["node"], G, gn)
+    mg = {}
+    loop nmg in gn["items"]:
+        when has_key(mfinal, nmg):
+            mg[nmg] = mfinal[nmg]
+    G["main_globals"] = mg
+    lines = ["; ModuleID = \"sagion_module\""]
+    lines = lines + runtime_declares()
+    lines = lines + global_decls(G)
+    lines = lines + build_main(G, prog)
+    loop fname in G["order"]:
+        sig = G["funcs"][fname]
+        lines = lines + build_function(G, sig["node"], sig)
+    loop uname6 in G["units"]:
+        when uname6 != "":
+            u6 = G["units"][uname6]
+            loop fname6 in u6["order"]:
+                lines = lines + build_mod_function(G, uname6, u6["funcs"][fname6]["node"], u6["funcs"][fname6])
+            lines = lines + build_init(G, uname6)
+    loop kname7 in G["kind_order"]:
+        kd7 = G["kinds"][kname7]
+        loop mname7 in kd7["methods"]:
+            lines = lines + build_method(G, kname7, mname7, kd7["methods"][mname7])
+    lines = lines + G["strdefs"]
+    give join("\n", lines) + "\n"
+
+# ---------- driver ----------
+
+use file
+use sys
+
+make collect_powers(n, pw):
+    when n["k"] == "use" and has(["file", "web", "sys"], n["mod"]):
+        pw[n["mod"]] = n["mod"]
+    loop c in frontlib.children(n):
+        collect_powers(c, pw)
+    give none
+
+make try_read(path):
+    attempt:
+        give {"ok": true, "src": file.read(path)}
+    failed e:
+        give {"ok": false, "src": ""}
+
+make dir_of(path):
+    d = ""
+    i = 0
+    loop ch in path:
+        when ch == "/":
+            d = sub(path, 0, i + 1)
+        i = i + 1
+    give d
+
+make collect_uses(n, ubox):
+    when n["k"] == "use":
+        push(ubox["items"], n["mod"])
+    loop c in frontlib.children(n):
+        collect_uses(c, ubox)
+    give none
+
+make unit_uses(prog):
+    ubox = {"items": []}
+    loop st in prog["body"]:
+        collect_uses(st, ubox)
+    give ubox["items"]
+
+make prereg_of(prog):
+    pr = {}
+    loop st in prog["body"]:
+        when st["k"] == "assign" and st["target"]["k"] == "name":
+            pr[st["target"]["name"]] = true
+        when st["k"] == "use":
+            pr[st["mod"]] = true
+    give pr
+
+make powers_of(prog):
+    pw = {}
+    loop st in prog["body"]:
+        collect_powers(st, pw)
+    give pw
+
+make new_unit(prog, dir, path):
+    give {"prog": prog, "dir": dir, "path": path, "funcs": {}, "order": [], "vars": {}, "fuses": {}, "prereg": prereg_of(prog), "powers": powers_of(prog)}
+
+make set_unit(G, uname):
+    u = G["units"][uname]
+    G["cur"] = uname
+    G["funcs"] = u["funcs"]
+    G["order"] = u["order"]
+    G["prereg"] = u["prereg"]
+    G["powers"] = u["powers"]
+    give none
+
+make run_compiler():
+    ERRBOX["set"] = false
+    ERRBOX["text"] = ""
+    args = sys.args()
+    inpath = "input.sion"
+    outpath = "output.ll"
+    when len(args) > 2:
+        fail_at(0, "E206", "usage: backend [input.sion [output.ll]]")
+    when len(args) >= 1:
+        inpath = args[0]
+    when len(args) == 2:
+        outpath = args[1]
+    src = file.read(inpath)
+    prog = frontlib.parse_program(src)
+    units = {}
+    units[""] = new_unit(prog, dir_of(inpath), inpath)
+    queue = [""]
+    qi = 0
+    repeat when qi < len(queue):
+        uname = queue[qi]
+        qi = qi + 1
+        u = units[uname]
+        loop mod in unit_uses(u["prog"]):
+            when not has_key(u["fuses"], mod):
+                when has(["file", "web", "sys"], mod):
+                    u["fuses"][mod] = mod
+                else:
+                    found = []
+                    cands = [u["dir"] + mod + ".sion", u["dir"] + "lib/" + mod + ".sion", mod + ".sion", "lib/" + mod + ".sion"]
+                    home9 = sys.env("SAGION_HOME")
+                    when home9 != none:
+                        when sys.env("SAGION_TRUSTED_STDLIB") == "1":
+                            cands = [home9 + "/lib/" + mod + ".sion"] + cands
+                        else:
+                            push(cands, home9 + "/lib/" + mod + ".sion")
+                    loop cand in cands:
+                        when len(found) == 0:
+                            tr = try_read(cand)
+                            when tr["ok"]:
+                                found = [cand, tr["src"]]
+                    when len(found) == 0:
+                        u["fuses"][mod] = none
+                    else:
+                        when has_key(units, mod) and units[mod]["path"] != found[0]:
+                            fail_at(1, "E405", "the name '" + mod + "' is used for two different modules")
+                        when not has_key(units, mod):
+                            mprog = frontlib.parse_program(found[1])
+                            units[mod] = new_unit(mprog, dir_of(found[0]), found[0])
+                            push(queue, mod)
+                        u["fuses"][mod] = mod
+    loop uname2 in units:
+        bad = find_bad(units[uname2]["prog"]["body"])
+        when bad != none:
+            unsupported_at(bad["line"], "'" + bad["k"] + "' in target programs (slice 2b)")
+    G = {"funcs": {}, "order": [], "strs": {}, "strdefs": [], "strn": 0, "prereg": {}, "in_make": false, "main_globals": {}, "main_final": {}, "powers": {}, "units": units, "cur": "", "all_calls": [], "kinds": {}, "kind_order": [], "method_ret": {}, "alias_cur": {}, "cur_params": []}
+    acbox = {"items": []}
+    loop uname3 in units:
+        loop bst in units[uname3]["prog"]["body"]:
+            collect_calls_node(bst, acbox)
+    G["all_calls"] = acbox["items"]
+    loop uname4 in units:
+        set_unit(G, uname4)
+        register_funcs(G, units[uname4]["prog"]["body"])
+        units[uname4]["order"] = G["order"]
+        collect_kinds_stmts(G, units[uname4]["prog"]["body"], uname4)
+    infer_kinds(G)
+    loop uname5 in units:
+        set_unit(G, uname5)
+        infer_funcs(G, units[uname5]["prog"]["body"])
+        units[uname5]["order"] = G["order"]
+    set_unit(G, "")
+    ir = compile_program(G, prog)
+    ERRBOX["set"] = false
+    file.write(outpath, ir)
+    show "backend: wrote " + outpath
+
+G = {}
+attempt:
+    run_compiler()
+failed e:
+    when ERRBOX["set"]:
+        sys.error(ERRBOX["text"])
+    else when frontlib.last_error() != "":
+        sys.error("BACKEND-ERROR - syntax error: " + frontlib.last_error())
+    else:
+        sys.error("BACKEND-INTERNAL - " + e)
+    sys.exit(1)

@@ -1,0 +1,5 @@
+use side
+use side
+loop 2 times:
+    use side
+show side.ping()

@@ -1,0 +1,40 @@
+# shopx - cart and invoice helpers, written in Sagion.
+# A cart item is {"name": text, "price": num, "qty": num}.
+make line_total(item):
+    give item.price * item.qty
+
+make subtotal(cart):
+    total = 0
+    loop item in cart:
+        total += line_total(item)
+    give total
+
+make item_count(cart):
+    total = 0
+    loop item in cart:
+        total += item.qty
+    give total
+
+make discount_amount(cart, percent):
+    give round(subtotal(cart) * percent) / 100
+
+make delivery_fee(cart, free_over, fee):
+    when subtotal(cart) >= free_over:
+        give 0
+    give fee
+
+make grand_total(cart, percent, free_over, fee):
+    give subtotal(cart) - discount_amount(cart, percent) + delivery_fee(cart, free_over, fee)
+
+make receipt_lines(cart):
+    out = []
+    loop item in cart:
+        push(out, item.name + " x" + text(item.qty) + " = " + text(line_total(item)))
+    give out
+
+make find_item(cart, name):
+    found = none
+    loop item in cart:
+        when item.name == name:
+            found = item
+    give found

@@ -1,0 +1,5 @@
+make double(n):
+    give n * 2
+make quad(n):
+    give double(double(n))
+base = double(10)

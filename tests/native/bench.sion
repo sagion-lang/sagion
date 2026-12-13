@@ -1,0 +1,6 @@
+n = 0
+total = 0
+repeat when n < 5000000:
+    total += n
+    n += 1
+show total

@@ -1,0 +1,46 @@
+# moneyx - money helpers, written in Sagion.
+make round_money(amount):
+    give round(amount * 100) / 100
+
+make percent_of(amount, percent):
+    give amount * percent / 100
+
+make after_discount(amount, percent):
+    give round_money(amount - percent_of(amount, percent))
+
+make with_tax(amount, percent):
+    give round_money(amount + percent_of(amount, percent))
+
+make split_bill(total, people):
+    give round_money(total / people)
+
+make grouped(amount):
+    whole = floor(abs(amount))
+    digits = text(whole)
+    out = ""
+    count = 0
+    i = len(digits) - 1
+    repeat when i >= 0:
+        out = digits[i] + out
+        count += 1
+        when count % 3 == 0 and i > 0:
+            out = "," + out
+        i -= 1
+    when amount < 0:
+        give "-" + out
+    give out
+
+make taka(amount):
+    rounded = round_money(amount)
+    whole = floor(abs(rounded))
+    cents = round((abs(rounded) - whole) * 100)
+    cents_text = text(cents)
+    when cents < 10:
+        cents_text = "0" + cents_text
+    sign = ""
+    when rounded < 0:
+        sign = "-"
+    give sign + "Tk " + grouped(rounded) + "." + cents_text
+
+make change_for(price, paid):
+    give round_money(paid - price)

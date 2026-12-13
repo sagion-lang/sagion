@@ -1,0 +1,59 @@
+# csvx - CSV helpers, written in Sagion.
+# Handles quoted fields and doubled quotes inside quoted fields.
+make parse_line(line):
+    fields = []
+    current = ""
+    quoted = false
+    i = 0
+    repeat when i < len(line):
+        ch = line[i]
+        when quoted:
+            when ch == "\"":
+                when i + 1 < len(line) and line[i + 1] == "\"":
+                    current = current + "\""
+                    i += 1
+                else:
+                    quoted = false
+            else:
+                current = current + ch
+        else when ch == "\"" and len(current) == 0:
+            quoted = true
+        else when ch == ",":
+            push(fields, current)
+            current = ""
+        else:
+            current = current + ch
+        i += 1
+    push(fields, current)
+    give fields
+
+make parse(text_value):
+    rows = []
+    loop line in lines(text_value):
+        when len(line) > 0:
+            push(rows, parse_line(line))
+    give rows
+
+make column(rows, index):
+    out = []
+    loop row in rows:
+        push(out, row[index])
+    give out
+
+make escape_field(value):
+    s = text(value)
+    when contains(s, ",") or contains(s, "\"") or contains(s, "\n"):
+        give "\"" + replace(s, "\"", "\"\"") + "\""
+    give s
+
+make to_line(fields):
+    out = []
+    loop field in fields:
+        push(out, escape_field(field))
+    give join(",", out)
+
+make to_text(rows):
+    out = []
+    loop row in rows:
+        push(out, to_line(row))
+    give join("\n", out)

@@ -1,0 +1,33 @@
+# source_check.sion — written IN Sagion, to help Sagion's own engine work.
+# It reads a .sion file, and reports its shape: lines, and how many
+# show / make / when / loop statements it uses. First step to self-hosting:
+# Sagion programs working on Sagion programs.
+
+use file
+src = file.read("examples/hello_tour.sion")
+rows = lines(src)
+
+show "Checking: examples/hello_tour.sion"
+show "Lines:", len(rows)
+
+count_show = 0
+count_make = 0
+count_when = 0
+count_loop = 0
+
+loop line in rows:
+    clean = trim(line)
+    when starts(clean, "show"):
+        count_show += 1
+    when starts(clean, "make"):
+        count_make += 1
+    when starts(clean, "when"):
+        count_when += 1
+    when starts(clean, "loop"):
+        count_loop += 1
+
+show "show:", count_show
+show "make:", count_make
+show "when:", count_when
+show "loop:", count_loop
+show "Sagion is already helping its own engine."

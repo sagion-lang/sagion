@@ -1,0 +1,37 @@
+# randx - deterministic random helpers, written in Sagion.
+# Same seed gives the same sequence: useful for tests and games.
+make next_seed(seed):
+    give (seed * 1103515245 + 12345) % 2147483648
+
+make randint(seed, low, high):
+    next_value = next_seed(seed)
+    span = high - low + 1
+    give {"seed": next_value, "value": low + next_value % span}
+
+make choice_text(seed, items):
+    picked = randint(seed, 0, len(items) - 1)
+    give {"seed": picked.seed, "value": items[picked.value]}
+
+make shuffle_nums(seed, nums):
+    out = []
+    loop n in nums:
+        push(out, n)
+    state = seed
+    i = len(out) - 1
+    repeat when i > 0:
+        picked = randint(state, 0, i)
+        state = picked.seed
+        tmp = out[i]
+        out[i] = out[picked.value]
+        out[picked.value] = tmp
+        i -= 1
+    give {"seed": state, "value": out}
+
+make dice(seed, sides):
+    give randint(seed, 1, sides)
+
+make coin(seed):
+    picked = randint(seed, 0, 1)
+    when picked.value == 0:
+        give {"seed": picked.seed, "value": "heads"}
+    give {"seed": picked.seed, "value": "tails"}

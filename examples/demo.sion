@@ -1,0 +1,43 @@
+# demo.sion — Sagion v0.3.1 hands-on demo
+# Shows: share semantics, repeat when + stop + skip, else when,
+# type labels, and the gated file module.
+
+show "=== 1. Share semantics ==="
+a = [1, 2]
+b = a
+b[0] = 99
+show "a[0] after changing b:", a[0]
+a += [3]
+show "len(a):", len(a), " len(b):", len(b)
+
+show "=== 2. repeat when, skip, stop ==="
+n = 0
+repeat when n < 10:
+    n += 1
+    when n == 3:
+        skip
+    when n == 5:
+        stop
+    show "round:", n
+
+show "=== 3. else when chain ==="
+score: num = 75
+when score > 90:
+    show "grade: A"
+else when score > 60:
+    show "grade: B"
+else:
+    show "grade: C"
+
+show "=== 4. Type label holds ==="
+attempt:
+    score = "text"
+failed e:
+    show "label caught it:", e
+
+show "=== 5. Gated power: use file ==="
+use file
+file.write("/tmp/sagion_demo.txt", "written by Sagion")
+show file.read("/tmp/sagion_demo.txt")
+
+show "=== Demo done ==="

@@ -1,0 +1,6 @@
+# textx — text helpers, written in Sagion.
+make shout(s):
+    give upper(s) + "!"
+
+make greet(name):
+    give "Hello, " + name

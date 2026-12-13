@@ -1,0 +1,7 @@
+use counter
+show counter.next()
+show counter.next()
+counter.reset()
+show counter.next()
+use counter
+show counter.next()

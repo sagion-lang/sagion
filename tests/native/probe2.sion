@@ -1,0 +1,6 @@
+s = "ঢাকা"
+show len(s)
+show s[0]
+loop ch in "ab":
+    show ch
+show upper("café")

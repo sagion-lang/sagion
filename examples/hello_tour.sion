@@ -1,0 +1,25 @@
+# Sagion — hello_tour.sion
+name = "Sam"
+score = 100
+
+show "Hello, {name}"
+show "Score:", score
+
+make add(a, b):
+    give a + b
+
+show "10 + 50 =", add(10, 50)
+
+when score > 90:
+    show "Top level"
+else:
+    show "Keep going"
+
+loop 3 times:
+    show "Sagion"
+
+items = [10, 20, 30]
+show "Total:", sum(items)
+
+loop item in items:
+    show "Item:", item

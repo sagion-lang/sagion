@@ -1,0 +1,54 @@
+# dictx - dictionary helpers, written in Sagion.
+make has_key(data, key):
+    loop k in data:
+        when k == key:
+            give true
+    give false
+
+make keys_of(data):
+    out = []
+    loop k in data:
+        push(out, k)
+    give out
+
+make values_of(data):
+    out = []
+    loop k in data:
+        push(out, data[k])
+    give out
+
+make get_or(data, key, fallback):
+    when has_key(data, key):
+        give data[key]
+    give fallback
+
+make merge(first, second):
+    out = {}
+    loop k in first:
+        out[k] = first[k]
+    loop k in second:
+        out[k] = second[k]
+    give out
+
+make count_values(items):
+    out = {}
+    loop item in items:
+        key = text(item)
+        when has_key(out, key):
+            out[key] = out[key] + 1
+        else:
+            out[key] = 1
+    give out
+
+make invert_text(data):
+    out = {}
+    loop k in data:
+        out[text(data[k])] = k
+    give out
+
+make pick(data, wanted_keys):
+    out = {}
+    loop k in wanted_keys:
+        when has_key(data, k):
+            out[k] = data[k]
+    give out

@@ -1,0 +1,30 @@
+show "Hello, native Sagion"
+x = 40
+y = 2
+show x + y
+show 7 / 2
+show 7 % 3
+name = "Sam"
+show "Creator: {name}"
+make fib(n):
+    when n < 2:
+        give n
+    give fib(n - 1) + fib(n - 2)
+show fib(15)
+total = 0
+loop i in [10, 20, 30]:
+    total += i
+show total
+loop 3 times:
+    show "tick"
+n = 0
+repeat when n < 3:
+    n += 1
+show n
+when total == 60:
+    show "sixty"
+else when total == 50:
+    show "fifty"
+else:
+    show "other"
+show len("one"), sum([1, 2, 3]), upper("fast")

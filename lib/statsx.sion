@@ -1,0 +1,60 @@
+# statsx - statistics helpers, written in Sagion.
+make swap_at(items, a, b):
+    tmp = items[a]
+    items[a] = items[b]
+    items[b] = tmp
+
+make sort_range(items, lo, hi):
+    when lo >= hi:
+        give none
+    mid = floor((lo + hi) / 2)
+    swap_at(items, mid, hi)
+    pivot = items[hi]
+    store = lo
+    scan = lo
+    repeat when scan < hi:
+        when items[scan] < pivot:
+            swap_at(items, store, scan)
+            store += 1
+        scan += 1
+    swap_at(items, store, hi)
+    sort_range(items, lo, store - 1)
+    sort_range(items, store + 1, hi)
+    give none
+
+make sorted_nums(nums):
+    out = [none] * len(nums)
+    copy_i = 0
+    repeat when copy_i < len(nums):
+        out[copy_i] = nums[copy_i]
+        copy_i += 1
+    sort_range(out, 0, len(out) - 1)
+    give out
+
+make mean(nums):
+    give sum(nums) / len(nums)
+
+make median(nums):
+    s = sorted_nums(nums)
+    mid = floor(len(s) / 2)
+    when len(s) % 2 == 1:
+        give s[mid]
+    give (s[mid - 1] + s[mid]) / 2
+
+make variance(nums):
+    m = mean(nums)
+    total = 0
+    loop n in nums:
+        total += (n - m) * (n - m)
+    give total / len(nums)
+
+make stdev(nums):
+    give sqrt(variance(nums))
+
+make percentile(nums, p):
+    s = sorted_nums(nums)
+    idx = floor((p / 100) * (len(s) - 1))
+    give s[idx]
+
+make summary(nums):
+    give {"count": len(nums), "mean": mean(nums), "median": median(nums), "min": min(nums), "max": max(nums), "stdev": stdev(nums)}

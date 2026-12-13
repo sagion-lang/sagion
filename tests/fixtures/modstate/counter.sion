@@ -1,0 +1,6 @@
+count = 0
+make next():
+    count += 1
+    give count
+make reset():
+    count = 0

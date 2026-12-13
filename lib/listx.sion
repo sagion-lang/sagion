@@ -1,0 +1,103 @@
+# listx - list helpers, written in Sagion.
+make reversed_list(items):
+    out = []
+    i = len(items) - 1
+    repeat when i >= 0:
+        push(out, items[i])
+        i -= 1
+    give out
+
+make swap_at(items, a, b):
+    tmp = items[a]
+    items[a] = items[b]
+    items[b] = tmp
+
+make sort_range(items, lo, hi):
+    when lo >= hi:
+        give none
+    mid = floor((lo + hi) / 2)
+    swap_at(items, mid, hi)
+    pivot = items[hi]
+    store = lo
+    scan = lo
+    repeat when scan < hi:
+        when items[scan] < pivot:
+            swap_at(items, store, scan)
+            store += 1
+        scan += 1
+    swap_at(items, store, hi)
+    sort_range(items, lo, store - 1)
+    sort_range(items, store + 1, hi)
+    give none
+
+make sorted_copy(items):
+    out = [none] * len(items)
+    copy_i = 0
+    repeat when copy_i < len(items):
+        out[copy_i] = items[copy_i]
+        copy_i += 1
+    sort_range(out, 0, len(out) - 1)
+    give out
+
+make sort_nums(nums):
+    give sorted_copy(nums)
+
+make sort_texts(words):
+    give sorted_copy(words)
+
+make unique_nums(nums):
+    out = []
+    loop n in nums:
+        when not contains(out, n):
+            push(out, n)
+    give out
+
+make unique_texts(words):
+    out = []
+    loop w in words:
+        when not contains(out, w):
+            push(out, w)
+    give out
+
+make take(items, count):
+    out = []
+    i = 0
+    repeat when i < count and i < len(items):
+        push(out, items[i])
+        i += 1
+    give out
+
+make drop(items, count):
+    out = []
+    i = count
+    repeat when i < len(items):
+        push(out, items[i])
+        i += 1
+    give out
+
+make chunk(items, size):
+    out = []
+    i = 0
+    repeat when i < len(items):
+        part = []
+        j = 0
+        repeat when j < size and i + j < len(items):
+            push(part, items[i + j])
+            j += 1
+        push(out, part)
+        i += size
+    give out
+
+make flatten(groups):
+    out = []
+    loop group in groups:
+        loop item in group:
+            push(out, item)
+    give out
+
+make count_value(items, wanted):
+    total = 0
+    loop item in items:
+        when item == wanted:
+            total += 1
+    give total

@@ -1,0 +1,3 @@
+show "side loaded"
+make ping():
+    give "pong"

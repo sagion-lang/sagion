@@ -1,0 +1,94 @@
+# validatex - input checking helpers, written in Sagion.
+make is_digits(s):
+    when len(s) == 0:
+        give false
+    loop ch in s:
+        when not contains("0123456789", ch):
+            give false
+    give true
+
+make is_number_text(s):
+    t = trim(s)
+    when len(t) == 0:
+        give false
+    dots = 0
+    i = 0
+    loop ch in t:
+        when ch == ".":
+            dots += 1
+        else when ch == "-" and i == 0:
+            dots = dots
+        else when not contains("0123456789", ch):
+            give false
+        i += 1
+    give dots <= 1
+
+make email_ok(s):
+    t = trim(s)
+    parts = split("@", t)
+    when len(parts) != 2:
+        give false
+    when len(parts[0]) == 0 or len(parts[1]) < 4:
+        give false
+    when contains(t, " "):
+        give false
+    domain_parts = split(".", parts[1])
+    give len(domain_parts) >= 2 and len(domain_parts[len(domain_parts) - 1]) >= 2
+
+make bd_phone_ok(s):
+    t = replace(replace(trim(s), " ", ""), "-", "")
+    when starts_with(t, "+880"):
+        t = "0" + substring_from(t, 4)
+    when len(t) != 11:
+        give false
+    when not starts_with(t, "01"):
+        give false
+    give is_digits(t)
+
+make substring_from(s, start):
+    out = ""
+    i = start
+    repeat when i < len(s):
+        out = out + s[i]
+        i += 1
+    give out
+
+make password_score(s):
+    score = 0
+    when len(s) >= 8:
+        score += 1
+    when len(s) >= 12:
+        score += 1
+    has_lower = false
+    has_upper = false
+    has_digit = false
+    has_symbol = false
+    loop ch in s:
+        when contains("abcdefghijklmnopqrstuvwxyz", ch):
+            has_lower = true
+        else when contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch):
+            has_upper = true
+        else when contains("0123456789", ch):
+            has_digit = true
+        else:
+            has_symbol = true
+    when has_lower:
+        score += 1
+    when has_upper:
+        score += 1
+    when has_digit:
+        score += 1
+    when has_symbol:
+        score += 1
+    give score
+
+make password_label(s):
+    score = password_score(s)
+    when score <= 2:
+        give "weak"
+    when score <= 4:
+        give "okay"
+    give "strong"
+
+make in_range(n, low, high):
+    give n >= low and n <= high

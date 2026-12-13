@@ -1,0 +1,36 @@
+# timex - duration and clock helpers, written in Sagion.
+make two_digits(n):
+    s = text(floor(n))
+    when len(s) < 2:
+        give "0" + s
+    give s
+
+make hms(total_seconds):
+    seconds = floor(total_seconds)
+    hours = floor(seconds / 3600)
+    minutes = floor((seconds - hours * 3600) / 60)
+    rest = seconds - hours * 3600 - minutes * 60
+    give {"hours": hours, "minutes": minutes, "seconds": rest}
+
+make clock(total_seconds):
+    parts = hms(total_seconds)
+    give two_digits(parts.hours) + ":" + two_digits(parts.minutes) + ":" + two_digits(parts.seconds)
+
+make minutes_seconds(total_seconds):
+    minutes = floor(total_seconds / 60)
+    seconds = floor(total_seconds - minutes * 60)
+    give two_digits(minutes) + ":" + two_digits(seconds)
+
+make to_seconds(hours, minutes, seconds):
+    give hours * 3600 + minutes * 60 + seconds
+
+make human_duration(total_seconds):
+    parts = hms(total_seconds)
+    when parts.hours > 0:
+        give text(parts.hours) + "h " + text(parts.minutes) + "m"
+    when parts.minutes > 0:
+        give text(parts.minutes) + "m " + text(parts.seconds) + "s"
+    give text(parts.seconds) + "s"
+
+make percent_of_day(hour, minute):
+    give round((hour * 60 + minute) * 100 / 1440)

@@ -1,0 +1,8 @@
+use helper
+make find_first(n):
+    loop c in helper.kids(n):
+        r = c * 10
+        when r != 0:
+            give r
+    give none
+show find_first(3)

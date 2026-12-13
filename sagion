@@ -1,0 +1,154 @@
+#!/bin/sh
+# Sagion — build anything. Launcher for the self-hosted compiler.
+# Usage: sagion build prog.sion [-o prog] | sagion run prog.sion [args...]
+#
+# The compiler is build/backend.bin, the Sagion-written back-end compiled
+# by itself (fixpoint-proven, tests/run_fixpoint_check.py). If it is
+# missing, this script bootstraps it once via sagionc.py; after that,
+# `sagion build compiler/backend.sion -o build/backend.bin` rebuilds the
+# compiler with itself. Assembling stays external: clang + runtime.c.
+set -u
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# Resolve a symlinked launcher so SAGION_HOME is the real install dir.
+if [ -L "$0" ] && command -v readlink >/dev/null 2>&1; then
+    real=$(readlink -f "$0" 2>/dev/null) && [ -n "$real" ] && DIR=$(dirname -- "$real")
+fi
+SAGION_HOME=$DIR
+export SAGION_HOME
+# User-granted env access + trusted stdlib, before run/build:
+#   sagion --allow-env NAME [--allow-env NAME2] run prog.sion
+#   sagion --trusted-stdlib run prog.sion
+while [ $# -ge 1 ]; do
+    case "$1" in
+        --allow-env)
+            [ $# -ge 2 ] || { echo "usage: sagion --allow-env NAME run prog.sion" >&2; exit 2; }
+            SAGION_ENV_ALLOW="${SAGION_ENV_ALLOW:+$SAGION_ENV_ALLOW,}$2"
+            export SAGION_ENV_ALLOW
+            shift 2 ;;
+        --trusted-stdlib)
+            SAGION_TRUSTED_STDLIB=1
+            export SAGION_TRUSTED_STDLIB
+            shift ;;
+        *) break ;;
+    esac
+done
+BACKEND="$DIR/build/backend.bin"
+RUNTIME="$DIR/runtime.c"
+
+# Python for the one-time bootstrap: the project venv when present,
+# otherwise system python3 (which then needs llvmlite installed).
+if [ -x "$DIR/.venv/bin/python" ]; then
+    PY="$DIR/.venv/bin/python"
+else
+    PY="python3"
+fi
+
+cc() {
+    if command -v clang >/dev/null 2>&1; then
+        clang "$@"
+    elif "$PY" -c "import ziglang" >/dev/null 2>&1; then
+        "$PY" -m ziglang cc "$@"
+    else
+        echo "sagion: no clang found to assemble IR." >&2
+        echo "sagion: install clang, or: $PY -m pip install ziglang" >&2
+        exit 1
+    fi
+}
+
+bootstrap() {
+    if ! "$PY" -c "import llvmlite" >/dev/null 2>&1; then
+        echo "sagion: first build needs llvmlite for the one-time bootstrap." >&2
+        echo "sagion: run:  $PY -m pip install -r \"$DIR/requirements.txt\"" >&2
+        echo "sagion: (or create $DIR/.venv and install requirements.txt into it)" >&2
+        exit 1
+    fi
+    echo "sagion: bootstrapping the self-hosted compiler (one time)..." >&2
+    mkdir -p "$DIR/build"
+    tmp=$(mktemp -d)
+    "$PY" "$DIR/sagionc.py" build "$DIR/compiler/backend.sion" \
+        -o "$tmp/backendA.bin" || exit 1
+    cp "$DIR/compiler/backend.sion" "$tmp/input.sion"
+    cp "$DIR/compiler/frontlib.sion" "$tmp/frontlib.sion"
+    (cd "$tmp" && ./backendA.bin >/dev/null) || exit 1
+    cc "$tmp/output.ll" "$RUNTIME" -O2 -lm -o "$BACKEND" || exit 1
+    rm -rf "$tmp"
+    echo "sagion: compiler ready at build/backend.bin" >&2
+}
+
+run_mode=0
+if [ $# -ge 1 ] && [ "$1" = "run" ]; then
+    run_mode=1
+    shift
+    input=${1:-}
+    if [ -z "$input" ]; then
+        echo "usage: sagion run prog.sion [args...]" >&2
+        exit 2
+    fi
+    shift
+    tmpbin=$(mktemp "${TMPDIR:-/tmp}/sagion_run.XXXXXX")
+    rm -f "$tmpbin"
+    "$0" build "$input" -o "$tmpbin" >/dev/null || exit 1
+    "$tmpbin" "$@"
+    code=$?
+    rm -f "$tmpbin"
+    exit $code
+fi
+if [ $# -lt 1 ] || [ "$1" != "build" ]; then
+    echo "usage: sagion build prog.sion [-o prog] | sagion run prog.sion [args...]" >&2
+    exit 2
+fi
+shift
+input=${1:-}
+if [ -z "$input" ]; then
+    echo "usage: sagion build prog.sion [-o prog] | sagion run prog.sion [args...]" >&2
+    exit 2
+fi
+shift
+output=""
+if [ $# -ge 2 ] && [ "$1" = "-o" ]; then
+    output=$2
+    shift 2
+fi
+if [ $# -ne 0 ]; then
+    echo "usage: sagion build prog.sion [-o prog] | sagion run prog.sion [args...]" >&2
+    exit 2
+fi
+if [ -z "$output" ]; then
+    output=$(basename "$input" .sion)
+fi
+
+[ -x "$BACKEND" ] || bootstrap
+
+# The launcher owns stale-output removal (slice 3 F3): a failed
+# compile must never leave a previous binary or IR behind. The one
+# exception is rebuilding the compiler itself: assemble to a
+# temporary path and replace backend.bin only on success, so a
+# failed self-rebuild never deletes the last working compiler.
+out_dir=$(CDPATH= cd -- "$(dirname -- "$output")" 2>/dev/null && pwd) || out_dir=""
+self_rebuild=0
+if [ -n "$out_dir" ] && [ "$out_dir/$(basename -- "$output")" = "$BACKEND" ]; then
+    self_rebuild=1
+fi
+dest="$output"
+if [ "$self_rebuild" = 1 ]; then
+    dest=$(mktemp "$DIR/build/.backend.XXXXXX")
+    rm -f "$dest"
+else
+    rm -f "$output"
+fi
+ir=$(mktemp "${TMPDIR:-/tmp}/sagion_ir.XXXXXX.ll")
+rm -f "$ir"
+if ! "$BACKEND" "$input" "$ir" >/dev/null; then
+    rm -f "$ir" "$dest"
+    exit 1
+fi
+if ! cc "$ir" "$RUNTIME" -O2 -lm -o "$dest"; then
+    rm -f "$ir" "$dest"
+    exit 1
+fi
+rm -f "$ir"
+if [ "$self_rebuild" = 1 ]; then
+    chmod +x "$dest"
+    mv -f "$dest" "$BACKEND"
+fi
+echo "sagion: built $output"

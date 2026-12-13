@@ -1,0 +1,6 @@
+use a
+use b
+pa = a.make_player()
+pb = b.make_player()
+show pa.label()
+show pb.label()

@@ -1,0 +1,53 @@
+# searchx - searching helpers, written in Sagion.
+make index_of(items_list, wanted_item):
+    i = 0
+    repeat when i < len(items_list):
+        when items_list[i] == wanted_item:
+            give i
+        i += 1
+    give -1
+
+make binary_index(sorted_list, target_value):
+    low = 0
+    high = len(sorted_list) - 1
+    repeat when low <= high:
+        mid = floor((low + high) / 2)
+        when sorted_list[mid] == target_value:
+            give mid
+        else when sorted_list[mid] < target_value:
+            low = mid + 1
+        else:
+            high = mid - 1
+    give -1
+
+make first_at_least(sorted_values, minimum_value):
+    found = none
+    loop n in sorted_values:
+        when found == none and n >= minimum_value:
+            found = n
+    give found
+
+make closest(nums_list, target_num):
+    best = nums_list[0]
+    best_gap = abs(best - target_num)
+    i = 0
+    repeat when i < len(nums_list):
+        gap = abs(nums_list[i] - target_num)
+        when gap < best_gap:
+            best = nums_list[i]
+            best_gap = gap
+        i += 1
+    give best
+
+make text_matches(words, part):
+    out = []
+    loop word in words:
+        when contains(lower(word), lower(part)):
+            push(out, word)
+    give out
+
+make starts_with_any(word, prefixes):
+    loop prefix in prefixes:
+        when starts_with(word, prefix):
+            give true
+    give false
