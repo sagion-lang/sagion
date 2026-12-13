@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/sagion-logo-dark.png" width="200" alt="Sagion logo"></p>
+
 # Sagion
 
 **Sagion — build anything.**
