@@ -10,7 +10,7 @@ software: a small simple core plus libraries.
 The name: **Sag** from *Sagittarius serpentarius*, the Secretary Bird —
 the archer of snakes, sole member of its family, whose stomp lands in
 about 15 milliseconds — plus **ion**, the charged particle. The bird is
-the mascot; dust is the origin story.
+the mascot; the name before Sagion was PiDust; the bird stayed.
 
 ## Run it
 
@@ -59,13 +59,13 @@ loop 3 times:
 ## Honest status
 
 Stage 4 complete (v0.10.0): the compiler is written in Sagion itself and
-rebuilds itself byte-identically (fixpoint-proven). 17 libraries ship in
-`lib/`. Stage 5 (public release) in progress: Apache-2.0 licensed,
-0.11.0 preview packaged (source + Linux x86_64 prebuilt, checksums,
+rebuilds itself byte-identically (fixpoint-proven). 18 libraries ship in
+`lib/`, including `jsonx` for JSON encoding. The 0.11.0 preview is
+published under Apache-2.0 (source + Linux x86_64 prebuilt, checksums,
 clean-room verified); trademark clearance remains before 1.0.
 `web.fetch` verifies TLS certificates by default and fails on HTTP
 error statuses (E401), at parity with the seed. `push(list, value)`
 appends in place in amortised O(1) — growing a list the easy way is
 no longer quadratic. Measured, not claimed: on a fib(32) benchmark Sagion runs about
 19x faster than CPython and about 2x slower than Rust, with no
-optimisation pass yet. Known limits are stated in `SPEC.md` §12.
+optimisation pass yet (same-machine medians, 2026-12-12; startup-included). Known limits are stated in `SPEC.md` §12.
