@@ -108,7 +108,7 @@ make art(t):
     give "nothing"
 
 make builtins():
-    give ["len", "text", "num", "sum", "min", "max", "round", "abs", "sqrt", "floor", "ceil", "upper", "lower", "join", "range_list", "range", "contains", "starts_with", "split", "lines", "has", "trim", "replace", "starts", "push"]
+    give ["len", "text", "num", "sum", "min", "max", "round", "abs", "sqrt", "floor", "ceil", "upper", "lower", "join", "range_list", "range", "contains", "starts_with", "split", "lines", "has", "trim", "replace", "starts", "push", "kind_of", "code", "char", "fail"]
 
 # ---------- inference state ----------
 # G = {"funcs": {name: sig}, "order": [names]}
@@ -444,8 +444,12 @@ make call_cat(G, e, env):
             when ac == "text" or ac == "any":
                 give "any"
         give "float"
-    when has(["upper", "lower", "trim", "replace"], nm):
+    when has(["upper", "lower", "trim", "replace", "kind_of", "char"], nm):
         give "text"
+    when nm == "code":
+        give "int"
+    when nm == "fail":
+        give "any"
     when has(["sum", "abs", "sqrt", "floor", "ceil", "min", "max"], nm):
         loop na in e["args"]:
             when cat(G, na, env) == "any":
@@ -2025,6 +2029,8 @@ make power_call(b, G, e, env):
     when pmod == "sys" and pattr == "exit":
         when pargs[0]["t"] == "any":
             callvoid(b, "sagion_sys_exit_any", "ptr " + pargs[0]["v"] + ", i64 " + ln)
+        else when pargs[0]["t"] == "float":
+            callvoid(b, "sagion_sys_exit_float", "double " + pargs[0]["v"] + ", i64 " + ln)
         else when is_num_t(pargs[0]["t"]) or pargs[0]["t"] == "bool":
             cc3 = convert(b, G, pargs[0]["v"], pargs[0]["t"], "int", e["line"])
             callvoid(b, "sagion_sys_exit", "i64 " + cc3)
@@ -2153,6 +2159,22 @@ make call_args(b, G, e, nm, args, env):
         uv = args[0]
         cv2 = convert(b, G, uv["v"], uv["t"], "text", e["line"])
         give {"v": callv(b, "ptr", "sagion_str_" + nm, "ptr " + cv2), "t": "text"}
+    when nm == "kind_of":
+        kv = args[0]
+        cvk = convert(b, G, kv["v"], kv["t"], "any", e["line"])
+        give {"v": callv(b, "ptr", "sagion_kind_of", "ptr " + cvk), "t": "text"}
+    when nm == "code":
+        cv = args[0]
+        cvc = convert(b, G, cv["v"], cv["t"], "text", e["line"])
+        give {"v": callv(b, "i64", "sagion_code", "ptr " + cvc + ", i64 " + ln), "t": "int"}
+    when nm == "char":
+        chv = args[0]
+        cvh = convert(b, G, chv["v"], chv["t"], "int", e["line"])
+        give {"v": callv(b, "ptr", "sagion_char", "i64 " + cvh + ", i64 " + ln), "t": "text"}
+    when nm == "fail":
+        fv = args[0]
+        cvf = convert(b, G, fv["v"], fv["t"], "text", e["line"])
+        give {"v": callv(b, "ptr", "sagion_fail", "ptr " + cvf + ", i64 " + ln), "t": "any"}
     when nm == "trim":
         tv2 = args[0]
         cv3 = convert(b, G, tv2["v"], tv2["t"], "text", e["line"])
@@ -3157,6 +3179,10 @@ make runtime_declares():
     push(d, "declare ptr @sagion_str_upper(ptr)")
     push(d, "declare ptr @sagion_str_lower(ptr)")
     push(d, "declare ptr @sagion_str_trim(ptr)")
+    push(d, "declare ptr @sagion_kind_of(ptr)")
+    push(d, "declare i64 @sagion_code(ptr, i64)")
+    push(d, "declare ptr @sagion_char(i64, i64)")
+    push(d, "declare ptr @sagion_fail(ptr, i64)")
     push(d, "declare ptr @sagion_str_replace(ptr, ptr, ptr)")
     push(d, "declare i64 @sagion_str_contains(ptr, ptr)")
     push(d, "declare i64 @sagion_str_starts(ptr, ptr)")
@@ -3189,6 +3215,7 @@ make runtime_declares():
     push(d, "declare void @sagion_sys_error(ptr)")
     push(d, "declare void @sagion_sys_exit(i64)")
     push(d, "declare void @sagion_sys_exit_any(ptr, i64)")
+    push(d, "declare void @sagion_sys_exit_float(double, i64)")
     push(d, "declare ptr @sagion_sys_env(ptr)")
     push(d, "declare void @sagion_mod_enter(ptr, i64)")
     push(d, "declare void @sagion_mod_leave()")

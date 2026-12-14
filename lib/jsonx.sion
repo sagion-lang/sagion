@@ -1,0 +1,74 @@
+# jsonx — JSON encoding, written in Sagion (SPEC jsonx rules).
+# encode(v) gives strict JSON text or fails E406: non-finite num,
+# kind instance, none dict key, nesting deeper than 64.
+make esc(s):
+    hex = "0123456789abcdef"
+    parts = []
+    loop ch in s:
+        c = code(ch)
+        when c == 34:
+            push(parts, "\\\"")
+        else when c == 92:
+            push(parts, "\\\\")
+        else when c == 8:
+            push(parts, "\\b")
+        else when c == 12:
+            push(parts, "\\f")
+        else when c == 10:
+            push(parts, "\\n")
+        else when c == 13:
+            push(parts, "\\r")
+        else when c == 9:
+            push(parts, "\\t")
+        else when c > 255:
+            fail("jsonx: character beyond byte range cannot be JSON-escaped")
+        else when c < 32 or c >= 127:
+            push(parts, "\\u00" + hex[floor(c / 16)] + hex[c % 16])
+        else:
+            push(parts, ch)
+    give join("", parts)
+
+make key_text(k: any):
+    kk = kind_of(k)
+    when kk == "text":
+        give esc(k)
+    when kk == "num":
+        t = text(k)
+        when t == "inf" or t == "-inf" or t == "nan":
+            fail("jsonx: non-finite number key cannot be JSON")
+        give esc(t)
+    when kk == "bool":
+        give text(k)
+    fail("jsonx: dict key of kind " + kk + " cannot be JSON")
+
+make encode_at(v: any, depth):
+    k = kind_of(v)
+    when k == "none":
+        give "null"
+    when k == "bool":
+        give text(v)
+    when k == "num":
+        t = text(v)
+        when t == "inf" or t == "-inf" or t == "nan":
+            fail("jsonx: non-finite number cannot be JSON")
+        give t
+    when k == "text":
+        give "\"" + esc(v) + "\""
+    when k == "kind":
+        fail("jsonx: kind instance cannot be JSON")
+    when k == "dict":
+        when depth >= 64:
+            fail("jsonx: nested deeper than 64")
+        parts = []
+        loop key in v:
+            push(parts, "\"" + key_text(key) + "\":" + encode_at(v[key], depth + 1))
+        give "{{" + join(",", parts) + "}}"
+    when depth >= 64:
+        fail("jsonx: nested deeper than 64")
+    parts = []
+    loop item in v:
+        push(parts, encode_at(item, depth + 1))
+    give "[" + join(",", parts) + "]"
+
+make encode(v: any):
+    give encode_at(v, 0)

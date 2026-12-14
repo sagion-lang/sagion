@@ -24,6 +24,7 @@ interpreter and the native compiler by `tests/run_libraries_check.py`
 | `validatex` | email, Bangladesh phone, password strength, digits | `validatex.email_ok(s)` |
 | `shopx` | cart subtotal, discount, delivery, receipt lines | `shopx.grand_total(cart, 10, 500, 60)` |
 | `tablex` | spreadsheet rows: filter, sort, group sum/count, top | `tablex.group_sum(rows, "city", "amount")` |
+| `jsonx` | strict JSON encode (E406 on non-finite/kind/none-key/depth>128) | `jsonx.encode({"a": 1})` |
 | `searchx` | index, binary search, closest, text matches | `searchx.binary_index([10, 20, 30], 20)` |
 
 Libraries accumulate with `push(...)` (in-place append), not
@@ -31,5 +32,5 @@ Libraries accumulate with `push(...)` (in-place append), not
 
 Honest limits: `urlx`/`textkit` are ASCII-profile in the native
 compiler; `randx` is deterministic (same seed, same sequence) and is
-for tests/games, not security; there is no JSON encoder, web server,
+for tests/games, not security; there is no web server,
 database, or package registry yet.

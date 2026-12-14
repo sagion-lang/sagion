@@ -394,7 +394,10 @@ def fmt(v, _seen=None):
     if v is True: return "true"
     if v is False: return "false"
     if v is None: return "none"
-    if isinstance(v, float) and v.is_integer(): return str(int(v))
+    if isinstance(v, float):
+        if v != v: return "nan"
+        if v in (float("inf"), float("-inf")): return "inf" if v > 0 else "-inf"
+        if v.is_integer() and -9223372036854775808.0 <= v < 9223372036854775808.0: return str(int(v))
     if isinstance(v, (list, dict, SagionInstance)):
         _seen = _seen if _seen is not None else set()
         if id(v) in _seen: return "..."
@@ -459,6 +462,10 @@ def _sys_exit(code):
         code = int(code)
     if not isinstance(code, (int, float)):
         raise SagionError("sys.exit needs a num code", None, "E304")
+    if isinstance(code, float) and not (-9223372036854775808.0 <= code < 9223372036854775808.0):
+        raise SagionError("sys.exit code is out of range", None, "E304")
+    if isinstance(code, int) and not (-9223372036854775808 <= code < 9223372036854775808):
+        raise SagionError("sys.exit code is out of range", None, "E304")
     raise SystemExit(int(code))
 
 # Built-in gated modules (SPEC.md Decision 4): power lives behind `use`.
@@ -467,6 +474,28 @@ BUILTIN_MODULES = {
     "web": {"fetch": _fetch_json},
     "file": {"read": _read_file, "write": _write_file},
 }
+
+def _code(v):
+    if not isinstance(v, str) or len(v) < 1:
+        raise SagionError("code() needs a character", None, "E304")
+    return ord(v[0])
+
+def _char(n):
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or n < 0 or n > 255:
+        raise SagionError("char() needs a number from 0 to 255", None, "E304")
+    return chr(int(n))
+
+def _fail(msg):
+    raise SagionError(fmt(msg), None, "E406")
+
+def _kind_of(v):
+    if v is None: return "none"
+    if isinstance(v, bool): return "bool"
+    if isinstance(v, (int, float)): return "num"
+    if isinstance(v, str): return "text"
+    if isinstance(v, list): return "list"
+    if isinstance(v, dict): return "dict"
+    return "kind"
 
 BUILTINS = {
     "len": len,
@@ -489,6 +518,10 @@ BUILTINS = {
     "replace": lambda s, a, b: str(s).replace(str(a), str(b)),
     "starts": lambda s, part: str(s).startswith(str(part)),
     "push": _push,
+    "kind_of": _kind_of,
+    "code": _code,
+    "char": _char,
+    "fail": _fail,
 }
 
 class Interpreter:

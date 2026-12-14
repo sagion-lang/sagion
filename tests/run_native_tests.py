@@ -274,6 +274,70 @@ push(d.xs, 3)
 push(d.xs, "x")
 show d.xs
 """,
+    # kind_of/code/char/fail + jsonx (2026-12-14 team verdict fix slice)
+    "kindofall": """
+show kind_of(2.5)
+show kind_of(2)
+show kind_of("x")
+show kind_of(true)
+show kind_of(none)
+show kind_of([1, "a"])
+show kind_of({"a": 1})
+kind Dog:
+    make start(n):
+        this.n = n
+show kind_of(Dog("R"))
+show code("A")
+show char(66)
+attempt:
+    fail("boom")
+failed e:
+    show e
+big = 10.0
+loop 400 times:
+    big = big * 10
+show big
+show big - big
+show 0 - big
+""",
+    "jsonxenc": """
+use jsonx
+show jsonx.encode({"name": "Sam", "tags": ["a", "b"], "ok": true, "x": none, "n": 1.5})
+show jsonx.encode("a\\"b\\\\c")
+s = "a" + char(13) + "b" + char(8) + char(12) + char(1) + char(31)
+show jsonx.encode(s)
+show jsonx.encode({1: "num", "1": "text"})
+big = 10.0
+loop 400 times:
+    big = big * 10
+attempt:
+    show jsonx.encode(big)
+failed e:
+    show e
+kind Dog:
+    make start(n):
+        this.n = n
+attempt:
+    show jsonx.encode(Dog("R"))
+failed e:
+    show e
+attempt:
+    show jsonx.encode({none: 1})
+failed e:
+    show e
+deep = []
+cur = deep
+loop 300 times:
+    nxt = []
+    push(cur, nxt)
+    cur = nxt
+attempt:
+    show jsonx.encode(deep)
+failed e:
+    show e
+""",
+    "jsonxdepth": 'use jsonx\nmake nest_dict(n):\n    d = {"a": 1}\n    loop n - 1 times:\n        d = {"a": d}\n    give d\nmake nest_list(n):\n    d = [1]\n    loop n - 1 times:\n        d = [d]\n    give d\nshow len(jsonx.encode(nest_dict(64)))\nattempt:\n    show jsonx.encode(nest_dict(65))\nfailed e:\n    show e\nshow len(jsonx.encode(nest_list(64)))\nattempt:\n    show jsonx.encode(nest_list(65))\nfailed e:\n    show e\nc = {"a": 1}\nc["self"] = c\nattempt:\n    show jsonx.encode(c)\nfailed e:\n    show e\nm = []\nd2 = {"x": m}\npush(m, d2)\nattempt:\n    show jsonx.encode(m)\nfailed e:\n    show e\nshow jsonx.encode({1: "a", "1": "b"})\nshow text(10000000000000000000.0)\n',
+    "fmtbandexit": 'show text(9250000000000000000.0)\nshow text(9000000000000000000.0)\nuse sys\nbig = 10.0\nloop 400 times:\n    big = big * 10\nattempt:\n    sys.exit(big)\nfailed e:\n    show e\nattempt:\n    sys.exit(9250000000000000000.0)\nfailed e:\n    show e\nd = {"c": big}\nattempt:\n    sys.exit(d.c)\nfailed e:\n    show e\nshow "alive"\n',
     "pushmod": "FIXTURE:pushmod",
     # Global-symbol underscore-join: kinds m (method x_y) and m_x
     # (method y) both yielded @sagion_m_m_x_y; symbols are dot-joined

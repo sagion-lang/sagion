@@ -3,7 +3,7 @@
 **Version:** Sagion 0.10.0 · **Status:** v0.3.x **semantically frozen for the seed-engine surface** (errata through v0.3.5 applied; v0.3.5 adds only the `use sys` power, §12.14); **§12 Native profile (v0.10.0) is the operative contract for the native compiler**, and prevails over earlier sections where they differ on native behaviour. The native compiler's category-locking rules in §7 are **frozen intent**, labelled as such — the seed suite cannot test native rejection.
 **Creator:** Samiul Haque Samir · **Tagline:** Small syntax. Native strike. Build anything.
 **Reference implementation:** `sagion.py` (seed engine, CPython 3.12.3, Linux)
-**Conformance:** `tests/run_tests.py` — 61 cases, all passing. Native profile (§12): `tests/run_native_tests.py` — 88 cases, all passing. Wasm profile (§12.10): `tests/run_wasm_check.py` — 4 cases, all passing. Stage 4 front-end check (§12.11): `tests/run_frontend_check.py` — 65 files, all passing (1 pinned divergence, §12.2). Stage 4 back-end check (§12.12–§12.14): `tests/run_backend_check.py` — 94 cases, all passing. Stage 4 fixpoint check (§12.14): `tests/run_fixpoint_check.py` — all passing. (Counts after the 2026-12-13 `push` amendment below; version numbers unchanged pending Sam's licence/release decision.)
+**Conformance:** `tests/run_tests.py` — 68 cases, all passing. Native profile (§12): `tests/run_native_tests.py` — 93 cases, all passing. Wasm profile (§12.10): `tests/run_wasm_check.py` — 4 cases, all passing. Stage 4 front-end check (§12.11): `tests/run_frontend_check.py` — 65 files, all passing (1 pinned divergence, §12.2). Stage 4 back-end check (§12.12–§12.14): `tests/run_backend_check.py` — 94 cases, all passing. Stage 4 fixpoint check (§12.14): `tests/run_fixpoint_check.py` — all passing. (Counts after the 2026-12-13 `push` amendment below; version numbers unchanged pending Sam's licence/release decision.)
 
 This document is the contract. Where the seed engine and this spec disagree,
 the spec wins and the engine is wrong. Changes after this freeze require a
@@ -203,6 +203,32 @@ and unusable arguments are E304 unless a more specific code is listed.
 | trim | `trim(text)` | text without edge spaces | — |
 | replace | `replace(text, from, to)` | text | — |
 | starts_with / starts | `starts_with(text, prefix)` | bool | alias pair |
+| kind_of | `kind_of(v)` | text — the value's kind name (table below) | — |
+| code | `code(ch)` | num — code of first character (seed: Unicode code point; native: first byte, ASCII profile §12) | E304 on empty/non-text |
+| char | `char(n)` | text — one character with code n (0–255) | E304 outside 0–255 |
+| fail | `fail(msg)` | never returns — raises a Sagion error carrying msg | **E406**, catchable by `attempt`/`failed` |
+
+**kind_of mapping (9 runtime tags → 7 names):** T_NONE→`none`,
+T_INT/T_FLOAT→`num`, T_TEXT→`text`, T_BOOL→`bool`,
+T_LIST/T_ALIST→`list`, T_DICT→`dict`, T_OBJ (and any unknown tag)→`kind`.
+`any` is a label, never a kind_of answer. Non-finite numbers print
+defined as `inf`/`-inf`/`nan` in both engines (finite guard before
+any integer cast; no UB).
+
+**jsonx library (`lib/jsonx.sion`, `jsonx.encode(v)`):** strict JSON
+or E406 via `fail`. Escaping is single-pass over all 34 required
+code points: `"`→`\"`, `\`→`\\`, U+0008→`\b`, U+000C→`\f`,
+U+000A→`\n`, U+000D→`\r`, U+0009→`\t`, other U+0000–U+001F→`\u00XX`.
+Non-finite num (value or key) fails — never emitted. Kind instance
+fails. Dict keys: text keys escaped; num/bool keys coerced to quoted
+text explicitly (`1`→`"1"`, `true`→`"true"`; note `1` and `"1"` then
+collide as duplicate JSON names, last wins in strict parsers); none
+key fails. Nesting deeper than 64 fails E406 (64 is the language
+nesting boundary; measured dict-encoder seed wall ~107, so 64 keeps
+list/dict/cycle E406 in both engines). Bytes >=127 escape as
+\u00XX; a character with code >255 fails E406. Exponent
+spelling (`1e+20`) is legal JSON and passes through.
+
 | push | `push(list, value)` | none — appends `value` to `list` **in place** (amortised O(1)); aliases see the new element, exactly like index assignment (§5 Sharing). This is the normal way to grow a list; `xs = xs + [v]` still works but copies the whole list every time. | E304 on wrong argument count or a non-list first argument. Native profile: a non-number pushed into a shared numeric list through a parameter/global/any value raises E305 instead of widening (§12.8) |
 
 ## 5c. Gated module contracts (frozen)
@@ -214,7 +240,7 @@ and unusable arguments are E304 unless a more specific code is listed.
 | file.write | `file.write(path, text)` | none — writes the text (formatted like `text(...)`) as UTF-8, replacing the file | E402 if the file cannot be written |
 | sys.args | `sys.args()` | fresh list of text — the arguments after the program name; REPL: `[]` | — (snapshot per call; mutating it affects nothing) |
 | sys.error | `sys.error(v)` | none — writes `v` formatted exactly like `text(v)` (any value), plus a newline, to stderr | — |
-| sys.exit | `sys.exit(code)` | never returns — leaves the program; **uncatchable** by `attempt`/`failed` | E304 if `code` is not a num (bool counts as 1/0) |
+| sys.exit | `sys.exit(code)` | never returns — leaves the program; **uncatchable** by `attempt`/`failed` | E304 if `code` is not a num (bool counts as 1/0) or is non-finite / outside [-2^63, 2^63) |
 | sys.env | `sys.env(name)` | text value of environment variable `name`, or `none` when unset or not allowlisted (default allowlist: SAGION_HOME, SAGION_TRUSTED_STDLIB; user widens via SAGION_ENV_ALLOW / launcher --allow-env NAME) | E202 wrong member / E206 wrong arity, as above |
 
 **`sys` contract (v0.10.0).** Seed invocation: `sagion.py run prog.sion a b`
@@ -229,8 +255,8 @@ zero; bool counts as 1/0; any other kind is E304 (compile-time when
 statically known natively, runtime otherwise, both engines). The
 host exit status is the truncated code modulo 256 (POSIX), so
 `sys.exit(-1)` exits 255 and `sys.exit(300)` exits 44; natively the
-code first wraps to int64 (§12), and in the seed a code beyond the
-host C long exits 255. `sys.exit` flushes stdout and stderr and
+code must lie in [-2^63, 2^63) and be finite, else E304 in both
+engines (catchable, since the program has not left yet). `sys.exit` flushes stdout and stderr and
 performs no Sagion-level cleanup (no scope-exit releases run).
 `sys.error` returns none. The wasm profile refuses `use sys`
 entirely (E901, §12.10/§12.14) — host-supplied argv does not make
@@ -307,6 +333,7 @@ the innermost loop). `stop`/`skip` outside a loop is error E501 (reported as
 | E403 | Removed form used (`fetch ... as json`, bare `read`/`write`) — migration error |
 | E404 | Module cycle |
 | E405 | Unknown module |
+| E406 | `fail(msg)` raised by the program/library |
 | E407 | `ask` reached end of input |
 | E501 | `stop` / `skip` outside a loop, or crossing a `make` boundary |
 | E900 | Seed-engine internal problem (incl. recursion-depth limit) |

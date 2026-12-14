@@ -338,8 +338,12 @@ class Infer:
             if e.args and self.cat(e.args[0], env) in (TEXT, ANY):
                 return ANY          # text parsing: int or float, decided by the text (seed _num)
             return FLOAT
-        if name in ("upper", "lower", "trim", "replace"):
+        if name in ("upper", "lower", "trim", "replace", "kind_of", "char"):
             return TEXT
+        if name == "code":
+            return INT
+        if name == "fail":
+            return ANY
         if name in ("sum", "abs", "sqrt", "floor", "ceil", "min", "max"):
             # Codegen returns a boxed any when an argument is any
             # (e.g. abs(any)); the category must say so, or a later
@@ -1042,6 +1046,10 @@ RUNTIME = {
     "sagion_str_contains": ir.FunctionType(I64, [PTR, PTR]),
     "sagion_str_starts": ir.FunctionType(I64, [PTR, PTR]),
     "sagion_str_trim": ir.FunctionType(PTR, [PTR]),
+    "sagion_kind_of": ir.FunctionType(PTR, [PTR]),
+    "sagion_code": ir.FunctionType(I64, [PTR, I64]),
+    "sagion_char": ir.FunctionType(PTR, [I64, I64]),
+    "sagion_fail": ir.FunctionType(PTR, [PTR, I64]),
     "sagion_str_replace": ir.FunctionType(PTR, [PTR, PTR, PTR]),
     "sagion_str_split": ir.FunctionType(PTR, [PTR, PTR]),
     "sagion_str_split_ws": ir.FunctionType(PTR, [PTR]),
@@ -1067,6 +1075,7 @@ RUNTIME = {
     "sagion_sys_error": ir.FunctionType(ir.VoidType(), [PTR]),
     "sagion_sys_exit": ir.FunctionType(ir.VoidType(), [I64]),
     "sagion_sys_exit_any": ir.FunctionType(ir.VoidType(), [PTR, I64]),
+    "sagion_sys_exit_float": ir.FunctionType(ir.VoidType(), [F64, I64]),
     "sagion_sys_env": ir.FunctionType(PTR, [PTR]),
     "sagion_frame_pop": ir.FunctionType(ir.VoidType(), []),
     "sagion_frame_track": ir.FunctionType(ir.VoidType(), [PTR, PTR]),
@@ -1843,6 +1852,8 @@ class Gen:
         elif mod == "sys" and e.fn.attr == "exit":
             if args[0][1] == ANY:
                 b.call(self.rt["sagion_sys_exit_any"], [args[0][0], ln])
+            elif args[0][1] == FLOAT:
+                b.call(self.rt["sagion_sys_exit_float"], [args[0][0], ln])
             elif args[0][1] in NUMS + (BOOL,):
                 c = self.convert(b, args[0][0], args[0][1], INT, e.line)
                 b.call(self.rt["sagion_sys_exit"], [c])
@@ -1990,6 +2001,18 @@ class Gen:
             v, t = args[0]
             v = self.convert(b, v, t, TEXT, e.line)
             return b.call(self.rt["sagion_str_" + name], [v]), TEXT
+        if name == "kind_of":
+            v, t = args[0]
+            return b.call(self.rt["sagion_kind_of"], [self.convert(b, v, t, ANY, e.line)]), TEXT
+        if name == "code":
+            v, t = args[0]
+            return b.call(self.rt["sagion_code"], [self.convert(b, v, t, TEXT, e.line), ln]), INT
+        if name == "char":
+            v, t = args[0]
+            return b.call(self.rt["sagion_char"], [self.convert(b, v, t, INT, e.line), ln]), TEXT
+        if name == "fail":
+            v, t = args[0]
+            return b.call(self.rt["sagion_fail"], [self.convert(b, v, t, TEXT, e.line), ln]), ANY
         if name == "trim":
             v, t = args[0]
             return b.call(self.rt["sagion_str_trim"], [self.convert(b, v, t, TEXT, e.line)]), TEXT

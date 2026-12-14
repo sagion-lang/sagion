@@ -111,8 +111,15 @@ int64_t sagion_str_len(SagionStr* a) { return a->len; }
 void sagion_str_incref(SagionStr* a) { if (a) a->rc++; }
 void sagion_str_decref(SagionStr* a) { if (a && --a->rc == 0) free(a); }
 
+/* Cast sweep: float->int64 only inside [-2^63, 2^63); outside is UB. */
+static int sagion_i64_safe(double v) { return isfinite(v) && v >= -9223372036854775808.0 && v < 9223372036854775808.0; }
+static int64_t sagion_f2i(double v) { return sagion_i64_safe(v) ? (int64_t)v : 0; }
+
 static void fmt_float(char* buf, double v) {
-    if (v == (double)(int64_t)v && v < 9.3e18 && v > -9.3e18) { sprintf(buf, "%" PRId64 "", (int64_t)v); return; }
+    /* Finite guard FIRST: casting inf/nan/huge to int64 is UB in C.
+       Non-finite prints defined: inf / -inf / nan (seed parity). */
+    if (!isfinite(v)) { strcpy(buf, isnan(v) ? "nan" : (v > 0 ? "inf" : "-inf")); return; }
+    if (sagion_i64_safe(v) && v == (double)(int64_t)v) { sprintf(buf, "%" PRId64 "", (int64_t)v); return; }
     /* shortest representation that round-trips — matches Python str(float) */
     for (int p = 1; p <= 17; p++) {
         sprintf(buf, "%.*g", p, v);
@@ -408,7 +415,7 @@ static SagionVal* any_arith(SagionVal* a, SagionVal* b, char op, int64_t line) {
 }
 SagionVal* sagion_any_sub(SagionVal* a, SagionVal* b, int64_t line) { return any_arith(a, b, '-', line); }
 SagionVal* sagion_any_mul(SagionVal* a, SagionVal* b, int64_t line) {
-    if (a->tag == T_TEXT && is_num(b)) { SagionStr* s = (SagionStr*)a->u.p; int64_t n = b->tag == T_INT ? b->u.i : (int64_t)b->u.f; if (n < 0) n = 0; SagionStr* r = sagion_str_new("", 0); for (int64_t i = 0; i < n; i++) { SagionStr* c = sagion_str_concat(r, s); sagion_str_decref(r); r = c; } return sagion_val_text(r); }
+    if (a->tag == T_TEXT && is_num(b)) { SagionStr* s = (SagionStr*)a->u.p; int64_t n = b->tag == T_INT ? b->u.i : sagion_f2i(b->u.f); if (n < 0) n = 0; SagionStr* r = sagion_str_new("", 0); for (int64_t i = 0; i < n; i++) { SagionStr* c = sagion_str_concat(r, s); sagion_str_decref(r); r = c; } return sagion_val_text(r); }
     if (is_num(a) && b->tag == T_TEXT) return sagion_any_mul(b, a, line);
     return any_arith(a, b, '*', line);
 }
@@ -467,7 +474,7 @@ int64_t sagion_any_len(SagionVal* v, int64_t line) {
 /* checked unboxing into concrete slots */
 int64_t sagion_unbox_int(SagionVal* v, int64_t line) {
     if (v->tag == T_INT) return v->u.i;
-    if (v->tag == T_FLOAT) return (int64_t)v->u.f;
+    if (v->tag == T_FLOAT) return sagion_f2i(v->u.f);
     if (v->tag == T_BOOL) return v->u.i;
     sagion_raise(line, "E302", "a value of the wrong kind reached a locked slot");
     return 0;
@@ -489,7 +496,7 @@ SagionVal* sagion_box_key_text(SagionStr* s) { return sagion_val_text(s); }
 SagionVal* sagion_box_key_int(int64_t i) { return sagion_val_int(i); }
 SagionVal* sagion_key_from_val(SagionVal* v, int64_t line) {
     if (v->tag == T_BOOL) { SagionVal* r = sagion_val_int(v->u.i); sagion_val_decref(v); return r; }
-    if (v->tag == T_FLOAT) { if (v->u.f == (double)(int64_t)v->u.f) { SagionVal* r = sagion_val_int((int64_t)v->u.f); sagion_val_decref(v); return r; } sagion_raise(line, "E209", "dictionary keys that are numbers must be whole in the native profile"); }
+    if (v->tag == T_FLOAT) { if (sagion_i64_safe(v->u.f) && v->u.f == (double)(int64_t)v->u.f) { SagionVal* r = sagion_val_int((int64_t)v->u.f); sagion_val_decref(v); return r; } sagion_raise(line, "E209", "dictionary keys that are numbers must be whole in the native profile"); }
     if (v->tag == T_INT || v->tag == T_TEXT || v->tag == T_NONE) { sagion_val_incref(v); return v; }
     sagion_raise(line, "E209", "that kind of value can't be a dictionary key");
     return NULL;
@@ -651,6 +658,31 @@ int64_t sagion_any_contains(SagionVal* v, SagionVal* n, int64_t line) {
     sagion_raise(line, "E305", "contains needs a list, dictionary, or text");
     return 0;
 }
+int64_t sagion_code(SagionStr* s, int64_t line) {
+    if (s->len < 1) { sagion_raise(line, "E304", "code() needs a character"); return 0; }
+    return (int64_t)(unsigned char)s->data[0];
+}
+SagionStr* sagion_char(int64_t n, int64_t line) {
+    if (n < 0 || n > 255) { sagion_raise(line, "E304", "char() needs a number from 0 to 255"); return NULL; }
+    char c = (char)n; return sagion_str_new(&c, 1);
+}
+SagionVal* sagion_fail(SagionStr* msg, int64_t line) {
+    sagion_raise(line, "E406", msg->data);
+    return NULL;
+}
+SagionStr* sagion_kind_of(SagionVal* v) {
+    const char* n = "kind";
+    switch (v->tag) {
+        case T_NONE: n = "none"; break;
+        case T_INT: case T_FLOAT: n = "num"; break;
+        case T_TEXT: n = "text"; break;
+        case T_BOOL: n = "bool"; break;
+        case T_LIST: case T_ALIST: n = "list"; break;
+        case T_DICT: n = "dict"; break;
+        default: n = "kind"; break;
+    }
+    return sagion_str_new(n, (int64_t)strlen(n));
+}
 int64_t sagion_list_contains(SagionList* l, double x) { for (int64_t i = 0; i < l->len; i++) if (l->items[i] == x) return 1; return 0; }
 SagionList* sagion_list_range(int64_t n) { SagionList* r = sagion_list_new(); for (int64_t i = 0; i < n; i++) r = sagion_list_push(r, (double)i); return r; }
 SagionStr* sagion_str_repeat(SagionStr* s, int64_t n) {
@@ -700,7 +732,7 @@ SagionVal* sagion_num_from_val(SagionVal* v, int64_t line) {
     int ok = end != buf && *end == 0;
     free(buf);
     if (!ok) sagion_raise(line, "E303", "that text isn't a number");
-    if (d == (double)(int64_t)d && d >= -9.0e18 && d <= 9.0e18) return sagion_val_int((int64_t)d);
+    if (sagion_i64_safe(d) && d == (double)(int64_t)d) return sagion_val_int((int64_t)d);
     return sagion_val_float(d);
 }
 
@@ -902,11 +934,15 @@ void sagion_sys_error(SagionStr* text) {
     fflush(stderr);
 }
 void sagion_sys_exit(int64_t code) { fflush(stdout); exit((int)code); }
+void sagion_sys_exit_float(double v, int64_t line) {
+    if (!sagion_i64_safe(v)) sagion_raise(line, "E304", "sys.exit code is out of range");
+    fflush(stdout); exit((int)(int64_t)v);
+}
 void sagion_sys_exit_any(SagionVal* v, int64_t line) {
     /* sys.exit with a dynamically-typed code (SPEC SS5c): num only. */
     int64_t code;
     if (v->tag == T_INT || v->tag == T_BOOL) code = v->u.i;
-    else if (v->tag == T_FLOAT) code = (int64_t)v->u.f;
+    else if (v->tag == T_FLOAT) { sagion_sys_exit_float(v->u.f, line); code = 0; }
     else sagion_raise(line, "E304", "sys.exit needs a num code");
     fflush(stdout); exit((int)code);
 }
@@ -1010,7 +1046,7 @@ static SagionVal* json_value(JsonCur* c) {
     char* end = NULL; double dv = strtod(c->p, &end);
     if (end == c->p) json_fail(c, "unexpected character");
     c->p = end;
-    if (dv == floor(dv) && dv >= -9.0e18 && dv <= 9.0e18 && !strchr(c->p - 1, '.')) return sagion_val_int((int64_t)dv);
+    if (dv == floor(dv) && sagion_i64_safe(dv) && !strchr(c->p - 1, '.')) return sagion_val_int((int64_t)dv);
     return sagion_val_float(dv);
 }
 typedef struct { char* data; size_t len, cap; } FetchBuf;
